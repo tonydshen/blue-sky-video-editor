@@ -608,3 +608,17 @@ function bsve_build_ffmpeg_args(array $plan, array $job, string $workDir, string
 
     return $args;
 }
+
+
+/** Base file name (no extension) of a job's finished video, from its title. */
+function bsve_video_slug(array $job): string
+{
+    $slug = preg_replace('/[^a-z0-9]+/i', '-', $job['project_title'] ?: 'blue-sky-video');
+    return trim(strtolower((string) $slug), '-') ?: 'blue-sky-video';
+}
+
+/** The public URL the finished video will have. Known before rendering starts. */
+function bsve_video_url(array $job): string
+{
+    return BSVE_PUB_URL . $job['job_id'] . '/' . rawurlencode(bsve_video_slug($job) . '.mp4');
+}

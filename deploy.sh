@@ -71,6 +71,7 @@ main() {
     sudo install -m 644 backend/bsve_config.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_lib.php    "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_upload.php "$SCRIPTS_DIR/"
+    sudo install -m 644 backend/bsve_status.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_worker.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_doctor.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/composer.json   "$SCRIPTS_DIR/"

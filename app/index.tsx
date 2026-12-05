@@ -8,8 +8,10 @@ import {
   ActivityIndicator,
   Alert,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -18,6 +20,39 @@ import {
 } from "react-native";
 
 const UPLOAD_URL = "https://datacommlab.com/scripts/bsve_upload.php";
+const STATUS_URL = "https://datacommlab.com/scripts/bsve_status.php";
+
+type LastVideo = { url: string; jobId: string };
+
+// Opens the video if it is ready; otherwise says what is happening, so the
+// user never lands on a bare "404 not found" page.
+async function openVideoIfReady(video: LastVideo) {
+  try {
+    const res = await fetch(`${STATUS_URL}?job=${encodeURIComponent(video.jobId)}`);
+    const info = await res.json();
+    if (!info.ok) {
+      Alert.alert("Video not found", "We could not find this video. Please make it again.");
+      return;
+    }
+    if (info.status === "done") {
+      Linking.openURL(info.url ?? video.url);
+    } else if (info.status === "failed") {
+      Alert.alert(
+        "Editing failed",
+        "Sorry — something went wrong while editing this video. Our team has been notified. Please try again, or contact support@datacommlab.com.",
+      );
+    } else {
+      Alert.alert(
+        "Still editing",
+        info.status === "queued"
+          ? "Your video is waiting its turn. This usually takes a few minutes, longer for many or long clips. Please check again shortly."
+          : "Your video is being edited right now. This usually takes a few minutes, longer for many or long clips. Please check again shortly.",
+      );
+    }
+  } catch {
+    Alert.alert("Could not check", "Please check your internet connection and try again.");
+  }
+}
 
 // --- Types ---
 type Position = "top" | "bottom" | "left" | "right";
@@ -93,10 +128,13 @@ export default function BlueSkyVideoEditor() {
   });
   const [uploading, setUploading] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  const [lastVideoUrl, setLastVideoUrl] = useState<LastVideo | null>(null);
 
   // Restore the profile and any work in progress on startup.
   useEffect(() => {
     (async () => {
+      const savedVideo = await AsyncStorage.getItem("@last_video");
+      if (savedVideo) setLastVideoUrl(JSON.parse(savedVideo));
       const savedProfile = await AsyncStorage.getItem("@user_profile");
       const savedDraft = await AsyncStorage.getItem("@bsve_draft");
       if (savedProfile) setProfile(JSON.parse(savedProfile));
@@ -201,7 +239,7 @@ export default function BlueSkyVideoEditor() {
     if (!profile.fname.trim() || !profile.email.trim()) {
       Alert.alert(
         "Profile incomplete",
-        "Enter your first name and email in the Profile tab. Your finished video is emailed to you.",
+        "Enter your first name and email in the Profile tab. Your name and email are used to contact you about your video.",
       );
       setTab("Profile");
       return;
@@ -253,12 +291,23 @@ export default function BlueSkyVideoEditor() {
 
       if (!result.ok) throw new Error(result.error ?? "Upload failed.");
 
+      const url: string = result.url;
+      const video: LastVideo = { url, jobId: String(result.job_id) };
+      setLastVideoUrl(video);
+      AsyncStorage.setItem("@last_video", JSON.stringify(video));
+
       Alert.alert(
         "Uploaded!",
-        `Your video is being edited. We'll email the link to ${profile.email} `
-          + `when it's ready — usually within a few minutes.\n\n`
-          + `If you don't see it in your inbox, please check your junk or spam `
-          + `folder — the first email from us often lands there.`,
+        "Your video is being edited. Its link is:\n\n"
+          + `${url}\n\n`
+          + "The link will work once editing is finished — usually a few "
+          + "minutes, but longer if you added many or long clips. Tap "
+          + "Check / open to see whether it is ready.",
+        [
+          { text: "Check / open", onPress: () => openVideoIfReady(video) },
+          { text: "Share link", onPress: () => Share.share({ message: url }) },
+          { text: "Done", style: "cancel" },
+        ],
       );
     } catch (e: unknown) {
       Alert.alert(
@@ -460,8 +509,8 @@ export default function BlueSkyVideoEditor() {
     <ScrollView style={styles.content}>
       <Text style={styles.section}>Your profile</Text>
       <Text style={styles.hint}>
-        Your finished video link is emailed to you, so your name and email are
-        required.
+        Your name and email are required so we can contact you about your
+        video. The video link is shown in the app after you upload.
       </Text>
 
       <Text style={styles.label}>First name *</Text>
@@ -513,6 +562,14 @@ export default function BlueSkyVideoEditor() {
       {tab === "Sound" && renderSound()}
       {tab === "Cover" && renderCover()}
       {tab === "Profile" && renderProfile()}
+
+      {lastVideoUrl && (
+        <TouchableOpacity onPress={() => openVideoIfReady(lastVideoUrl)}>
+          <Text style={styles.lastLink}>
+            Your last video — tap to check or open: {lastVideoUrl.url}
+          </Text>
+        </TouchableOpacity>
+      )}
 
       <TouchableOpacity
         style={[styles.doneBtn, uploading && styles.doneBtnDisabled]}
@@ -619,6 +676,13 @@ const styles = StyleSheet.create({
   chipSelected: { backgroundColor: "#1976d2", borderColor: "#1976d2" },
   chipText: { color: "#4a5b68", fontSize: 13 },
   chipTextSelected: { color: "#fff", fontWeight: "600" },
+  lastLink: {
+    color: "#1976d2",
+    fontSize: 12,
+    textDecorationLine: "underline",
+    marginHorizontal: 16,
+    marginTop: 8,
+  },
   doneBtn: {
     backgroundColor: "#1976d2",
     margin: 16,

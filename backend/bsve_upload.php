@@ -13,6 +13,7 @@ error_reporting(E_ALL);
 header('Content-Type: application/json');
 
 require_once __DIR__ . '/bsve_config.php';
+require_once __DIR__ . '/bsve_lib.php';
 
 function bsve_fail(string $message, int $status = 400): never
 {
@@ -38,7 +39,7 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     bsve_fail('POST required.', 405);
 }
 
-// --- Profile. The email is required: it is how the finished video is delivered. ---
+// --- Profile. The email is required (contact info; the video link is shown in the app). ---
 $fname = bsve_post('fname');
 $lname = bsve_post('lname');
 $email = bsve_post('email');
@@ -153,5 +154,6 @@ file_put_contents(
 echo json_encode([
     'ok'      => true,
     'job_id'  => $jobId,
-    'message' => "Your video is being edited. We'll email the link to {$email} when it's ready.",
+    'url'     => bsve_video_url($job),
+    'message' => 'Your video is being edited. The link works once editing finishes.',
 ]);

@@ -102,24 +102,16 @@ function bsve_mail(string $to, string $subject, string $body, string $headers): 
     return $ok;
 }
 
+/**
+ * Admin notices only. The user is not emailed: the app shows them the video's
+ * link as soon as the upload finishes, and many providers (Outlook) reject our
+ * mail anyway.
+ */
 function bsve_email_success(array $job, string $url): void
 {
-    $name = $job['profile']['fname'];
-    $title = $job['project_title'] !== '' ? $job['project_title'] : 'your video';
-
-    $body = "Hi {$name},\n\n"
-        . "Your edited video is ready.\n\n"
-        . "Watch it here:\n{$url}\n\n"
-        . "Project: {$title}\n"
-        . 'Clips: ' . count($job['clips']) . "\n\n"
-        . "Thanks for using Blue Sky Video Editor.\n"
-        . "-- datacommlab.com\n";
-
     $headers = 'From: ' . BSVE_FROM_EMAIL . "\r\n"
-        . 'Reply-To: ' . BSVE_ADMIN_EMAIL . "\r\n"
         . "Content-Type: text/plain; charset=UTF-8\r\n";
 
-    bsve_mail($job['profile']['email'], 'Your Blue Sky video is ready', $body, $headers);
     bsve_mail(
         BSVE_ADMIN_EMAIL,
         'BSVE render complete: ' . $job['job_id'],
@@ -133,14 +125,6 @@ function bsve_email_failure(array $job, string $reason): void
     $headers = 'From: ' . BSVE_FROM_EMAIL . "\r\n"
         . "Content-Type: text/plain; charset=UTF-8\r\n";
 
-    bsve_mail(
-        $job['profile']['email'],
-        'We could not finish your Blue Sky video',
-        "Hi {$job['profile']['fname']},\n\n"
-        . "Something went wrong while editing your video, and our team has been notified. "
-        . "We'll look into it and get back to you.\n\n-- datacommlab.com\n",
-        $headers
-    );
     bsve_mail(
         BSVE_ADMIN_EMAIL,
         'BSVE render FAILED: ' . $job['job_id'],
@@ -191,8 +175,7 @@ foreach (bsve_pending_jobs($onlyJob) as $job) {
         bsve_log($jobDir, 'Validated plan: ' . json_encode($plan));
 
         // 4. Render.
-        $slug = preg_replace('/[^a-z0-9]+/i', '-', $job['project_title'] ?: 'blue-sky-video');
-        $slug = trim(strtolower((string) $slug), '-') ?: 'blue-sky-video';
+        $slug = bsve_video_slug($job);
         $outFile = $jobDir . '/' . $slug . '.mp4';
 
         $args = bsve_build_ffmpeg_args($plan, $job, $jobDir, $outFile);
@@ -227,7 +210,7 @@ foreach (bsve_pending_jobs($onlyJob) as $job) {
         }
         @chmod($pubFile, 0644);
 
-        $url = BSVE_PUB_URL . $jobId . '/' . rawurlencode(basename($pubFile));
+        $url = bsve_video_url($job);
         $job['status'] = 'done';
         $job['url'] = $url;
         $job['finished_at'] = date('c');
