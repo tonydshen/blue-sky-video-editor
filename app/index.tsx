@@ -1,5 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as DocumentPicker from "expo-document-picker";
+import { File } from "expo-file-system";
+import { fetch } from "expo/fetch";
 import * as ImagePicker from "expo-image-picker";
 import React, { useEffect, useState } from "react";
 import {
@@ -233,21 +235,13 @@ export default function BlueSkyVideoEditor() {
 
       form.append("clip_count", String(clips.length));
       clips.forEach((clip, i) => {
-        form.append(`clip_${i}`, {
-          uri: clip.uri,
-          type: "video/mp4",
-          name: clip.name,
-        } as unknown as Blob);
+        form.append(`clip_${i}`, new File(clip.uri), clip.name);
         form.append(`clip_text_${i}`, clip.text);
         form.append(`clip_pos_${i}`, clip.position);
       });
 
       if (soundTrack) {
-        form.append("soundtrack", {
-          uri: soundTrack.uri,
-          type: soundTrack.mimeType,
-          name: soundTrack.name,
-        } as unknown as Blob);
+        form.append("soundtrack", new File(soundTrack.uri), soundTrack.name);
       }
 
       const response = await fetch(UPLOAD_URL, {

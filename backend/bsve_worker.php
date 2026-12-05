@@ -90,6 +90,18 @@ function bsve_save(array $job): void
     );
 }
 
+/**
+ * mail() wrapper: sets the envelope sender (-f) so the message does not leave
+ * as www-data@hostname (a common reason for spam-filtering), and logs the
+ * result so a failed hand-off to the MTA is visible.
+ */
+function bsve_mail(string $to, string $subject, string $body, string $headers): bool
+{
+    $ok = mail($to, $subject, $body, $headers, '-f' . BSVE_FROM_EMAIL);
+    error_log('[bsve] mail to ' . $to . ' "' . $subject . '": ' . ($ok ? 'accepted by MTA' : 'FAILED'));
+    return $ok;
+}
+
 function bsve_email_success(array $job, string $url): void
 {
     $name = $job['profile']['fname'];
@@ -107,8 +119,8 @@ function bsve_email_success(array $job, string $url): void
         . 'Reply-To: ' . BSVE_ADMIN_EMAIL . "\r\n"
         . "Content-Type: text/plain; charset=UTF-8\r\n";
 
-    mail($job['profile']['email'], 'Your Blue Sky video is ready', $body, $headers);
-    mail(
+    bsve_mail($job['profile']['email'], 'Your Blue Sky video is ready', $body, $headers);
+    bsve_mail(
         BSVE_ADMIN_EMAIL,
         'BSVE render complete: ' . $job['job_id'],
         "Job {$job['job_id']} finished.\nUser: {$job['profile']['email']}\nURL: {$url}\n",
@@ -121,7 +133,7 @@ function bsve_email_failure(array $job, string $reason): void
     $headers = 'From: ' . BSVE_FROM_EMAIL . "\r\n"
         . "Content-Type: text/plain; charset=UTF-8\r\n";
 
-    mail(
+    bsve_mail(
         $job['profile']['email'],
         'We could not finish your Blue Sky video',
         "Hi {$job['profile']['fname']},\n\n"
@@ -129,7 +141,7 @@ function bsve_email_failure(array $job, string $reason): void
         . "We'll look into it and get back to you.\n\n-- datacommlab.com\n",
         $headers
     );
-    mail(
+    bsve_mail(
         BSVE_ADMIN_EMAIL,
         'BSVE render FAILED: ' . $job['job_id'],
         "Job {$job['job_id']} failed.\nUser: {$job['profile']['email']}\nReason: {$reason}\n",
