@@ -13,7 +13,7 @@ app  --multipart POST-->  scripts/bsve_upload.php  -->  /var/lib/bsve/<job>/job.
                                                               |
                               Claude plans the edit --> FFmpeg renders
                                                               |
-                        /var/www/html/tmp/bsve/<job>/video.mp4 (public) --> emailed to the user
+                        /var/www/html/tmp/bsve/uploads/<First_Last_ID>/<project>/<project>.mp4 (public) --> link shown in the app
 ```
 
 ## Storage layout — and why it is split
@@ -21,7 +21,8 @@ app  --multipart POST-->  scripts/bsve_upload.php  -->  /var/lib/bsve/<job>/job.
 | Directory | Holds | Served over HTTP? |
 | --- | --- | --- |
 | `/var/lib/bsve/<job-id>/` | `job.json` (name, email, phone, IP), the raw uploaded clips, caption sidecars, `render.log`, the worker lock | **No** — outside the web root |
-| `/var/www/html/tmp/bsve/<job-id>/` | the finished `.mp4`, nothing else | Yes |
+| `/var/www/html/tmp/bsve/uploads/<First_Last_ID>/<project>/` | the finished `.mp4`, nothing else | Yes |
+| `/var/lib/bsve/users/<First_Last_ID>/projects.json` | the user's project list (title -> folder) | **No** |
 
 The finished video needs a public URL so the user can open it from an email.
 Everything else must not be public: a job id is only a timestamp plus random
@@ -105,7 +106,7 @@ cd ~/android/blue-sky-video-editor
 
 `deploy.sh` copies the PHP into `/var/www/html/scripts/`, creates the private
 work directory `/var/lib/bsve/` and the public publish directory
-`/var/www/html/tmp/bsve/`, runs `composer install`, and warns about anything
+`/var/www/html/tmp/bsve/uploads/`, runs `composer install`, and warns about anything
 missing.
 
 ### PHP upload limits
@@ -233,3 +234,19 @@ for cost, change `BSVE_MODEL` in `bsve_config.php` to `claude-sonnet-5`.
 - Clips are never trimmed; each plays in full.
 - Rendering is single-threaded and serial — one job at a time, by design, so a
   long render cannot starve the web server.
+
+
+---
+
+## Users, registration and projects
+
+- Users register once (`scripts/bsve_register.php`) in the same `bluesky.customers`
+  table as Blue Sky Post, under app code **1002** (`BSVE_APP_CODE`). The server
+  needs `/var/www/html/includes/bluesky_db.php` (already there for Blue Sky Post).
+  The app asks the server to check registration before uploading any clips.
+- Each user's videos live in `uploads/First_Last_ID/<project>/<project>.mp4`.
+- A project is identified by its title (case and spacing ignored). Making a
+  video with the title of an existing project replaces that video and keeps its
+  link; any other title creates a new project.
+- Videos made before this change were published directly under `tmp/bsve/<job>/`.
+  They are no longer linked from anywhere; `bsve_doctor.php` flags leftovers.

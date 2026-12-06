@@ -32,7 +32,7 @@ main() {
     # the user's name/email/phone/IP); PUB_DIR is public and only ever receives
     # the finished MP4. Keep WORK_DIR outside the document root.
     WORK_DIR="/var/lib/bsve"
-    PUB_DIR="/var/www/html/tmp/bsve"
+    PUB_DIR="/var/www/html/tmp/bsve/uploads"
 
     # 1. Sync the working tree to GitHub (the 'secret sauce' hard reset forces
     #    the server to match origin/main exactly, discarding local drift).
@@ -72,6 +72,7 @@ main() {
     sudo install -m 644 backend/bsve_lib.php    "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_upload.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_status.php "$SCRIPTS_DIR/"
+    sudo install -m 644 backend/bsve_register.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_worker.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/bsve_doctor.php "$SCRIPTS_DIR/"
     sudo install -m 644 backend/composer.json   "$SCRIPTS_DIR/"

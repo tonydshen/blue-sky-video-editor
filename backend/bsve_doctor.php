@@ -188,11 +188,15 @@ if (!is_dir(BSVE_PUB_DIR)) {
         warning("publish dir owned by $owner, not www-data", 'sudo chown -R www-data:www-data ' . BSVE_PUB_DIR);
     }
 
-    // Nothing but MP4s belongs here. Anything else is a leak — most likely a
-    // leftover job directory from before the work/publish split.
+    // Nothing but MP4s belongs here, laid out as <user>/<project>/<name>.mp4.
+    // Anything else is a leak — most likely a leftover job directory from
+    // before the work/publish split.
     $leaked = [];
-    foreach (glob(BSVE_PUB_DIR . '*/*') ?: [] as $path) {
-        if (is_dir($path) || !str_ends_with(strtolower($path), '.mp4')) {
+    $it = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator(BSVE_PUB_DIR, FilesystemIterator::SKIP_DOTS)
+    );
+    foreach ($it as $path => $info) {
+        if (!$info->isFile() || !str_ends_with(strtolower($path), '.mp4') || $it->getDepth() !== 2) {
             $leaked[] = $path;
         }
     }
@@ -200,11 +204,24 @@ if (!is_dir(BSVE_PUB_DIR)) {
         ok('publish dir contains only MP4s');
     } else {
         bad(
-            count($leaked) . ' non-video file(s) exposed in the publish dir, e.g. ' . basename(dirname($leaked[0])) . '/' . basename($leaked[0]),
-            "Legacy jobs from before the work/publish split leak contact details and raw\n"
-            . "           uploads. Review, then remove: sudo rm -rf " . BSVE_PUB_DIR . '*'
+            count($leaked) . ' unexpected file(s) in the publish dir, e.g. ' . substr($leaked[0], strlen(BSVE_PUB_DIR)),
+            "Only <user>/<project>/<name>.mp4 belongs here. Leftovers from before the\n"
+            . "           work/publish split leak contact details and raw uploads. Review, then remove."
         );
     }
+}
+
+// --- Registration database (bluesky.customers, shared with Blue Sky Post). ---
+section('Registration database');
+try {
+    $pdo = bsve_pdo();
+    $n = $pdo->query('SELECT COUNT(*) FROM customers WHERE app_code = ' . (int) BSVE_APP_CODE)->fetchColumn();
+    ok('connected to the bluesky database', "$n user(s) registered under app code " . BSVE_APP_CODE);
+} catch (Throwable $e) {
+    bad(
+        'cannot use the bluesky database: ' . $e->getMessage(),
+        'Put the DB settings in ' . BSVE_DB_CONFIG . ' (same file Blue Sky Post uses; see its includes/bluesky_db.php.example)'
+    );
 }
 
 // ------------------------------------------------------------- Upload limits

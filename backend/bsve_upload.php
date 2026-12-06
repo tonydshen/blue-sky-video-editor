@@ -39,15 +39,49 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     bsve_fail('POST required.', 405);
 }
 
-// --- Profile. The email is required (contact info; the video link is shown in the app). ---
+// --- Profile and registration. ---
+// Only registered users can make videos (same bluesky.customers table as Blue
+// Sky Post, under this app's own code). The user is found by the email in
+// their app profile; anyone else gets a link to the registration page.
+// action=check_user only answers "is this user registered?" so the app can
+// ask before sending any large files.
 $fname = bsve_post('fname');
 $lname = bsve_post('lname');
-$email = bsve_post('email');
+$email = trim(bsve_post('email'));
 $phone = bsve_post('phone');
 
 if ($fname === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
     bsve_fail('A first name and a valid email address are required.');
 }
+
+try {
+    $customer = bsve_find_customer(bsve_pdo(), $email);
+} catch (Throwable $e) {
+    error_log('bsve_upload.php: customer lookup failed: ' . $e->getMessage());
+    bsve_fail("We couldn't check your registration right now. Please try again later.", 500);
+}
+
+$registerLink = BSVE_REGISTER_URL . '?' . http_build_query([
+    'fname' => $fname, 'lname' => $lname, 'email' => $email, 'phone' => $phone,
+]);
+
+if (bsve_post('action', 'upload') === 'check_user') {
+    echo json_encode(['ok' => true, 'registered' => (bool) $customer, 'register_url' => $registerLink]);
+    exit;
+}
+if (!$customer) {
+    echo json_encode([
+        'ok'           => false,
+        'registered'   => false,
+        'register_url' => $registerLink,
+        'error'        => "Please register before making a video. No Blue Sky Video Editor account uses the email \"{$email}\".",
+    ]);
+    exit;
+}
+// Videos and records use the registered name.
+$fname = $customer['first_name'];
+$lname = $customer['last_name'];
+$userDir = bsve_user_dir_name($customer);
 
 // --- Clips. ---
 $clipCount = (int) bsve_post('clip_count', '0');
@@ -114,12 +148,27 @@ if (isset($_FILES['soundtrack']) && $_FILES['soundtrack']['error'] === UPLOAD_ER
     $soundtrack = ['path' => $dest, 'name' => $_FILES['soundtrack']['name']];
 }
 
+// --- Find or create the project. ---
+// A title that matches one of this user's projects updates it (same folder,
+// same link); any other title starts a new project.
+$projectTitle = bsve_cut(bsve_post('project_title'), 100);
+try {
+    $project = bsve_claim_project($userDir, $projectTitle !== '' ? $projectTitle : 'My Video');
+} catch (Throwable $e) {
+    error_log('bsve_upload.php: project lookup failed: ' . $e->getMessage());
+    bsve_fail('Could not save your project. Please try again.', 500);
+}
+
 // --- The job record the worker will pick up. ---
 $job = [
     'job_id'        => $jobId,
+    'customer_id'   => (int) $customer['id'],
+    'user_dir'      => $userDir,
+    'project_folder' => $project['folder'],
+    'is_update'     => $project['is_update'],
     'status'        => 'queued',
     'created_at'    => date('c'),
-    'project_title' => bsve_cut(bsve_post('project_title'), 100),
+    'project_title' => $projectTitle,
     'transition'    => bsve_post('transition', 'wipeleft'),
     'clips'         => $clips,
     'soundtrack'    => $soundtrack,
@@ -155,5 +204,6 @@ echo json_encode([
     'ok'      => true,
     'job_id'  => $jobId,
     'url'     => bsve_video_url($job),
+    'action'  => $project['is_update'] ? 'updated' : 'created',
     'message' => 'Your video is being edited. The link works once editing finishes.',
 ]);

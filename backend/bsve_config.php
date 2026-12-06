@@ -14,11 +14,22 @@
 // clips, the caption sidecar files, and the render log. None of that may ever
 // be served over HTTP.
 //
-// BSVE_PUB_DIR is PUBLIC and holds one thing per job: the finished MP4, which
-// needs a URL the user can open from an email. Nothing else is copied there.
+// BSVE_PUB_DIR is PUBLIC and holds only finished MP4s, one folder per user
+// (First_Last_ID) and one subfolder per project:
+//     uploads/Tony_Shen_12/my-trip/my-trip.mp4
+// Nothing else is ever copied there.
+//
+// Each user's list of projects (title -> folder) is kept in the private
+// BSVE_WORK_DIR/users/<First_Last_ID>/projects.json, not beside the video.
 const BSVE_WORK_DIR = '/var/lib/bsve/';
-const BSVE_PUB_DIR  = '/var/www/html/tmp/bsve/';
-const BSVE_PUB_URL  = 'https://datacommlab.com/tmp/bsve/';
+const BSVE_PUB_DIR  = '/var/www/html/tmp/bsve/uploads/';
+const BSVE_PUB_URL  = 'https://datacommlab.com/tmp/bsve/uploads/';
+
+// Users register once, in the same bluesky.customers table Blue Sky Post uses,
+// under their own app code. The DB password lives outside git (see SETUP.md).
+const BSVE_APP_CODE     = 1002;
+const BSVE_DB_CONFIG    = '/var/www/html/includes/bluesky_db.php';
+const BSVE_REGISTER_URL = 'https://datacommlab.com/scripts/bsve_register.php';
 
 const BSVE_ADMIN_EMAIL = 'support@datacommlab.com';
 const BSVE_FROM_EMAIL  = 'noreply@datacommlab.com';

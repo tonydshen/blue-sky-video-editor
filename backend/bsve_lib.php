@@ -610,15 +610,140 @@ function bsve_build_ffmpeg_args(array $plan, array $job, string $workDir, string
 }
 
 
-/** Base file name (no extension) of a job's finished video, from its title. */
+// ---------------------------------------------------------------------------
+// Users and projects
+// ---------------------------------------------------------------------------
+
+/** Connects to the bluesky database (settings and password live outside git). */
+function bsve_pdo(): PDO
+{
+    if (!is_readable(BSVE_DB_CONFIG)) {
+        throw new RuntimeException('missing DB config ' . BSVE_DB_CONFIG);
+    }
+    $c = include BSVE_DB_CONFIG;
+    return new PDO(
+        "mysql:host={$c['host']};dbname={$c['dbname']};charset=utf8mb4",
+        $c['user'],
+        $c['pass'],
+        [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+        ]
+    );
+}
+
+/** The user's customer record for this app, or null (email match ignores case). */
+function bsve_find_customer(PDO $pdo, string $email): ?array
+{
+    $email = trim($email);
+    if ($email === '') {
+        return null;
+    }
+    $stmt = $pdo->prepare(
+        'SELECT id, first_name, last_name, email FROM customers WHERE email = ? AND app_code = ? LIMIT 1'
+    );
+    $stmt->execute([$email, BSVE_APP_CODE]);
+    return $stmt->fetch() ?: null;
+}
+
+/** First_Last_ID, e.g. Tony_Shen_12. Letters and digits only in the names. */
+function bsve_user_dir_name(array $customer): string
+{
+    $parts = [];
+    foreach ([$customer['first_name'], $customer['last_name']] as $name) {
+        $clean = preg_replace('/[^a-zA-Z0-9]/', '', (string) $name);
+        if ($clean !== '') {
+            $parts[] = $clean;
+        }
+    }
+    if (!$parts) {
+        $parts[] = 'User';   // e.g. a name written only in Chinese
+    }
+    $parts[] = (int) $customer['id'];
+    return implode('_', $parts);
+}
+
+/** Titles match ignoring case and extra spaces. */
+function bsve_normalize_title(string $title): string
+{
+    $title = trim((string) preg_replace('/\s+/u', ' ', $title));
+    return function_exists('mb_strtolower') ? mb_strtolower($title, 'UTF-8') : strtolower($title);
+}
+
+/** Folder-safe name for a project title. */
+function bsve_title_slug(string $title): string
+{
+    $slug = preg_replace('/[^a-z0-9]+/i', '-', $title);
+    return trim(strtolower((string) $slug), '-') ?: 'blue-sky-video';
+}
+
+/**
+ * Finds or creates the user's project for this title. A title that matches
+ * one of the user's projects (ignoring case and spacing) is an UPDATE: it
+ * reuses the same folder, so the video's link stays the same. Any other title
+ * is a new project with a new folder.
+ *
+ * The list lives in the private work dir, under an exclusive lock so two
+ * uploads cannot claim the same folder.
+ *
+ * @return array{folder:string,is_update:bool}
+ */
+function bsve_claim_project(string $userDir, string $title): array
+{
+    $dir = BSVE_WORK_DIR . 'users/' . $userDir;
+    if (!is_dir($dir) && !mkdir($dir, 0750, true) && !is_dir($dir)) {
+        throw new RuntimeException("Could not create $dir");
+    }
+    $lock = fopen($dir . '/.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX)) {
+        throw new RuntimeException('Could not lock the projects list');
+    }
+    try {
+        $file = $dir . '/projects.json';
+        $index = is_file($file) ? json_decode((string) file_get_contents($file), true) : [];
+        if (!is_array($index)) {
+            $index = [];
+        }
+
+        $key = bsve_normalize_title($title);
+        $now = date('c');
+        if (isset($index[$key])) {
+            $index[$key]['updated'] = $now;
+            $result = ['folder' => $index[$key]['folder'], 'is_update' => true];
+        } else {
+            $taken = array_map(static fn ($p) => strtolower($p['folder']), $index);
+            $slug = bsve_title_slug($title);
+            $folder = $slug;
+            for ($n = 2; in_array(strtolower($folder), $taken, true); $n++) {
+                $folder = $slug . '-' . $n;
+            }
+            $index[$key] = ['title' => $title, 'folder' => $folder, 'created' => $now, 'updated' => $now];
+            $result = ['folder' => $folder, 'is_update' => false];
+        }
+        file_put_contents($file, json_encode($index, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        return $result;
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
+/** Base file name (no extension) of a job's finished video: its project folder. */
 function bsve_video_slug(array $job): string
 {
-    $slug = preg_replace('/[^a-z0-9]+/i', '-', $job['project_title'] ?: 'blue-sky-video');
-    return trim(strtolower((string) $slug), '-') ?: 'blue-sky-video';
+    return $job['project_folder'] ?? bsve_title_slug($job['project_title'] ?: 'blue-sky-video');
+}
+
+/** The public folder (filesystem path) the finished video is published into. */
+function bsve_pub_dir(array $job): string
+{
+    return BSVE_PUB_DIR . ($job['user_dir'] ?? $job['job_id']) . '/' . bsve_video_slug($job);
 }
 
 /** The public URL the finished video will have. Known before rendering starts. */
 function bsve_video_url(array $job): string
 {
-    return BSVE_PUB_URL . $job['job_id'] . '/' . rawurlencode(bsve_video_slug($job) . '.mp4');
+    return BSVE_PUB_URL . ($job['user_dir'] ?? $job['job_id']) . '/'
+        . rawurlencode(bsve_video_slug($job)) . '/' . rawurlencode(bsve_video_slug($job) . '.mp4');
 }

@@ -231,6 +231,17 @@ export default function BlueSkyVideoEditor() {
     });
 
   // --- Submit ---
+  // Only registered users can make videos; unregistered users get a link to register.
+  const askToRegister = (registerUrl: string) =>
+    Alert.alert(
+      "Registration Required",
+      `Please register with Blue Sky Video Editor first. Use the same email as in your profile (${profile.email.trim()}).`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Register", onPress: () => Linking.openURL(registerUrl) },
+      ],
+    );
+
   const handleDone = async () => {
     if (clips.length === 0) {
       Alert.alert("No videos yet", "Add at least one video clip first.");
@@ -247,6 +258,21 @@ export default function BlueSkyVideoEditor() {
 
     setUploading(true);
     try {
+      // Check registration first, so large files aren't sent for nothing.
+      const check = new FormData();
+      check.append("action", "check_user");
+      check.append("fname", profile.fname);
+      check.append("lname", profile.lname);
+      check.append("email", profile.email.trim());
+      check.append("phone", profile.phone);
+      const checkRes = await fetch(UPLOAD_URL, { method: "POST", body: check });
+      const checked = await checkRes.json();
+      if (!checked.ok) throw new Error(checked.error ?? "Could not check your registration.");
+      if (!checked.registered) {
+        askToRegister(checked.register_url);
+        return;
+      }
+
       const form = new FormData();
       form.append("project_title", projectTitle);
       form.append("transition", transition);
@@ -268,7 +294,7 @@ export default function BlueSkyVideoEditor() {
 
       form.append("fname", profile.fname);
       form.append("lname", profile.lname);
-      form.append("email", profile.email);
+      form.append("email", profile.email.trim());
       form.append("phone", profile.phone);
 
       form.append("clip_count", String(clips.length));
@@ -289,7 +315,13 @@ export default function BlueSkyVideoEditor() {
       });
       const result = await response.json();
 
-      if (!result.ok) throw new Error(result.error ?? "Upload failed.");
+      if (!result.ok) {
+        if (result.registered === false && result.register_url) {
+          askToRegister(result.register_url);
+          return;
+        }
+        throw new Error(result.error ?? "Upload failed.");
+      }
 
       const url: string = result.url;
       const video: LastVideo = { url, jobId: String(result.job_id) };
@@ -297,8 +329,11 @@ export default function BlueSkyVideoEditor() {
       AsyncStorage.setItem("@last_video", JSON.stringify(video));
 
       Alert.alert(
-        "Uploaded!",
-        "Your video is being edited. Its link is:\n\n"
+        result.action === "updated" ? "Project updated!" : "Uploaded!",
+        (result.action === "updated"
+          ? "Your project with this title is being re-edited. Its link stays the same, and shows the new video once editing finishes.\n\n"
+          : "")
+          + "Your video is being edited. Its link is:\n\n"
           + `${url}\n\n`
           + "The link will work once editing is finished — usually a few "
           + "minutes, but longer if you added many or long clips. Tap "
@@ -329,6 +364,10 @@ export default function BlueSkyVideoEditor() {
         value={projectTitle}
         onChangeText={setProjectTitle}
       />
+      <Text style={styles.hint}>
+        A new title starts a new project. Using the title of one of your
+        earlier projects replaces that video, and its link stays the same.
+      </Text>
 
       <View style={styles.sectionHeader}>
         <Text style={styles.section}>Video clips</Text>

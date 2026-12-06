@@ -196,7 +196,7 @@ foreach (bsve_pending_jobs($onlyJob) as $job) {
         // 5. Publish ONLY the finished MP4 to the web root. Everything else —
         //    job.json with the user's contact details, the raw source clips,
         //    the caption sidecars, this log — stays in the private work dir.
-        $pubDir = BSVE_PUB_DIR . $jobId;
+        $pubDir = bsve_pub_dir($job);
         if (!is_dir($pubDir) && !mkdir($pubDir, 0755, true) && !is_dir($pubDir)) {
             throw new RuntimeException("Could not create the publish directory {$pubDir}.");
         }
