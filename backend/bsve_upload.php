@@ -126,8 +126,15 @@ for ($i = 0; $i < $clipCount; $i++) {
         $position = 'bottom';
     }
 
+    // The user's transition into the NEXT clip; empty = the default style.
+    $transitionAfter = bsve_post("clip_transition_{$i}");
+    if (!in_array($transitionAfter, BSVE_TRANSITIONS, true)) {
+        $transitionAfter = '';
+    }
+
     $clips[] = [
         'index'        => $i,
+        'transition_after' => $transitionAfter,
         'path'         => $dest,
         'text'         => bsve_cut(bsve_post("clip_text_{$i}"), 200),
         'position'     => $position,
@@ -169,7 +176,8 @@ $job = [
     'status'        => 'queued',
     'created_at'    => date('c'),
     'project_title' => $projectTitle,
-    'transition'    => bsve_post('transition', 'wipeleft'),
+    'transition'    => in_array(bsve_post('transition'), BSVE_TRANSITIONS, true) ? bsve_post('transition') : 'wipeleft',
+    'description'   => bsve_cut(bsve_post('project_description'), 1000),
     'clips'         => $clips,
     'soundtrack'    => $soundtrack,
     'cover'         => [

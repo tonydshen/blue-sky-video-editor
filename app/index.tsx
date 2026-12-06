@@ -3,12 +3,17 @@ import * as DocumentPicker from "expo-document-picker";
 import { File } from "expo-file-system";
 import { fetch } from "expo/fetch";
 import * as ImagePicker from "expo-image-picker";
-import React, { useEffect, useState } from "react";
+import * as VideoThumbnails from "expo-video-thumbnails";
+import React, { useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Animated,
+  Image,
   KeyboardAvoidingView,
   Linking,
+  Modal,
+  PanResponder,
   Platform,
   ScrollView,
   Share,
@@ -62,7 +67,11 @@ interface Clip {
   name: string;
   text: string;
   position: Position;
+  // Transition into the NEXT clip (a TRANSITIONS key); unset = the default.
+  transitionAfter?: string;
 }
+
+type Screen = "Main" | "Cover" | "Description" | "Profile" | "Arrange";
 
 interface SoundTrack {
   uri: string;
@@ -89,16 +98,17 @@ interface Profile {
   phone: string;
 }
 
-// The transition styles the server accepts. `wipeleft` is the documented default.
-const TRANSITIONS: { key: string; label: string }[] = [
-  { key: "wipeleft", label: "Wipe →" },
-  { key: "wiperight", label: "Wipe ←" },
-  { key: "wipeup", label: "Wipe ↑" },
-  { key: "wipedown", label: "Wipe ↓" },
-  { key: "fade", label: "Fade" },
-  { key: "dissolve", label: "Dissolve" },
-  { key: "slideleft", label: "Slide →" },
-  { key: "circleopen", label: "Circle" },
+// The seven transitions the user can pick for each gap between clips.
+// `wipeleft` is the default for any gap the user leaves alone.
+const DEFAULT_TRANSITION = "wipeleft";
+const TRANSITIONS: { key: string; label: string; icon: string }[] = [
+  { key: "wipeleft", label: "Wipe →", icon: "▶" },
+  { key: "wiperight", label: "Wipe ←", icon: "◀" },
+  { key: "fade", label: "Fade", icon: "◑" },
+  { key: "dissolve", label: "Dissolve", icon: "▒" },
+  { key: "slideleft", label: "Slide →", icon: "⇨" },
+  { key: "slideright", label: "Slide ←", icon: "⇦" },
+  { key: "circleopen", label: "Circle", icon: "◎" },
 ];
 
 const POSITIONS: Position[] = ["top", "bottom", "left", "right"];
@@ -110,13 +120,271 @@ const EMPTY_ENDING: Ending = {
   disclaimer: "",
 };
 
-export default function BlueSkyVideoEditor() {
-  const [tab, setTab] = useState<"Clips" | "Sound" | "Cover" | "Profile">(
-    "Clips",
+// --- Arrange: clips in one horizontal line ---
+const TILE_W = 104;
+const TILE_H = 132;
+const GAP_W = 44; // the narrow space between two clips; tap it to pick a transition
+const STRIDE = TILE_W + GAP_W;
+
+// First-frame thumbnail of a video; null until it is ready (or if it fails).
+function useVideoThumbnail(uri: string) {
+  const [thumb, setThumb] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    VideoThumbnails.getThumbnailAsync(uri, { time: 0 })
+      .then((r) => !cancelled && setThumb(r.uri))
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [uri]);
+  return thumb;
+}
+
+const transitionOf = (key?: string) =>
+  TRANSITIONS.find((t) => t.key === (key || DEFAULT_TRANSITION)) ?? TRANSITIONS[0];
+
+// One clip tile plus the narrow gap after it. Press and hold the tile, then
+// drag it left or right. Tap the gap to choose the transition into the next clip.
+function ArrangeUnit({
+  clip,
+  index,
+  count,
+  offset,
+  dragging,
+  selected,
+  dragX,
+  onDragStart,
+  onDragMove,
+  onDragEnd,
+  onSelect,
+  onPickGap,
+}: {
+  clip: Clip;
+  index: number;
+  count: number;
+  offset: number;
+  dragging: boolean;
+  selected: boolean;
+  dragX: Animated.Value;
+  onDragStart: (index: number) => void;
+  onDragMove: (dx: number) => void;
+  onDragEnd: () => void;
+  onSelect: (index: number) => void;
+  onPickGap: (index: number) => void;
+}) {
+  const thumb = useVideoThumbnail(clip.uri);
+
+  // The pan responder is created once, so it reads the latest props via a ref.
+  const latest = useRef({ index, onDragStart, onDragMove, onDragEnd });
+  latest.current = { index, onDragStart, onDragMove, onDragEnd };
+  const armed = useRef(false); // set by the long press; lets the drag take over
+  const granted = useRef(false);
+
+  const finish = () => {
+    if (!armed.current) return;
+    armed.current = false;
+    granted.current = false;
+    latest.current.onDragEnd();
+  };
+
+  const responder = useRef(
+    PanResponder.create({
+      // Before the long press, never intercept: swipes scroll the strip.
+      onMoveShouldSetPanResponderCapture: () => armed.current,
+      onPanResponderGrant: () => {
+        granted.current = true;
+      },
+      onPanResponderMove: (_, g) => latest.current.onDragMove(g.dx),
+      onPanResponderRelease: finish,
+      onPanResponderTerminate: finish,
+      onPanResponderTerminationRequest: () => false,
+    }),
+  ).current;
+
+  return (
+    <Animated.View
+      style={[
+        styles.unit,
+        dragging
+          ? { zIndex: 10, transform: [{ translateX: dragX }, { scale: 1.06 }] }
+          : { transform: [{ translateX: offset }] },
+      ]}
+      {...responder.panHandlers}
+    >
+      <TouchableOpacity
+        activeOpacity={0.85}
+        delayLongPress={300}
+        onPress={() => onSelect(index)}
+        onLongPress={() => {
+          armed.current = true;
+          granted.current = false;
+          latest.current.onDragStart(latest.current.index);
+        }}
+        // Lifted without moving: drop it where it is.
+        onPressOut={() => armed.current && !granted.current && finish()}
+        style={[styles.tile, selected && styles.tileSelected]}
+      >
+        {thumb ? (
+          <Image source={{ uri: thumb }} style={styles.tileImg} />
+        ) : (
+          <View style={[styles.tileImg, styles.tilePlain]}>
+            <Text style={{ fontSize: 28 }}>🎬</Text>
+          </View>
+        )}
+        <View style={styles.tileNum}>
+          <Text style={styles.tileNumText}>{index + 1}</Text>
+        </View>
+        <Text style={styles.tileName} numberOfLines={1}>
+          {clip.name}
+        </Text>
+      </TouchableOpacity>
+
+      {index < count - 1 ? (
+        <TouchableOpacity
+          style={styles.gap}
+          onPress={() => onPickGap(index)}
+          disabled={dragging}
+          accessibilityLabel={`Transition after clip ${index + 1}`}
+        >
+          <Text style={[styles.gapIcon, !clip.transitionAfter && styles.gapIconDefault]}>
+            {transitionOf(clip.transitionAfter).icon}
+          </Text>
+        </TouchableOpacity>
+      ) : (
+        <View style={styles.gap} />
+      )}
+    </Animated.View>
   );
+}
+
+function ArrangeStrip({
+  clips,
+  selected,
+  onSelect,
+  onMove,
+  onPickGap,
+}: {
+  clips: Clip[];
+  selected: number | null;
+  onSelect: (index: number | null) => void;
+  onMove: (from: number, to: number) => void;
+  onPickGap: (index: number) => void;
+}) {
+  const dragX = useRef(new Animated.Value(0)).current;
+  // Ref for gesture callbacks (always current) + state for rendering.
+  const dragRef = useRef<{ from: number; to: number } | null>(null);
+  const [drag, setDrag] = useState<{ from: number; to: number } | null>(null);
+
+  const onDragStart = (index: number) => {
+    dragX.setValue(0);
+    dragRef.current = { from: index, to: index };
+    setDrag(dragRef.current);
+    onSelect(index);
+  };
+
+  const onDragMove = (dx: number) => {
+    const d = dragRef.current;
+    if (!d) return;
+    dragX.setValue(dx);
+    const to = Math.max(0, Math.min(clips.length - 1, d.from + Math.round(dx / STRIDE)));
+    if (to !== d.to) {
+      dragRef.current = { from: d.from, to };
+      setDrag(dragRef.current);
+    }
+  };
+
+  const onDragEnd = () => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    setDrag(null);
+    if (d && d.from !== d.to) {
+      onMove(d.from, d.to);
+      onSelect(d.to);
+    }
+  };
+
+  // While dragging, the clips between the start and the target slide over.
+  const offsetFor = (i: number) => {
+    if (!drag || i === drag.from) return 0;
+    if (drag.from < drag.to && i > drag.from && i <= drag.to) return -STRIDE;
+    if (drag.from > drag.to && i >= drag.to && i < drag.from) return STRIDE;
+    return 0;
+  };
+
+  return (
+    <ScrollView
+      horizontal
+      scrollEnabled={!drag}
+      showsHorizontalScrollIndicator
+      style={styles.strip}
+      contentContainerStyle={styles.stripContent}
+    >
+      {clips.map((clip, i) => (
+        <ArrangeUnit
+          key={`${clip.uri}-${i}`}
+          clip={clip}
+          index={i}
+          count={clips.length}
+          offset={offsetFor(i)}
+          dragging={drag?.from === i}
+          selected={selected === i}
+          dragX={dragX}
+          onDragStart={onDragStart}
+          onDragMove={onDragMove}
+          onDragEnd={onDragEnd}
+          onSelect={onSelect}
+          onPickGap={onPickGap}
+        />
+      ))}
+    </ScrollView>
+  );
+}
+
+// Chooser for the transition between two clips.
+function TransitionPicker({
+  visible,
+  current,
+  title,
+  onPick,
+  onClose,
+}: {
+  visible: boolean;
+  current?: string;
+  title: string;
+  onPick: (key: string) => void;
+  onClose: () => void;
+}) {
+  const active = current || DEFAULT_TRANSITION;
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={onClose}>
+        <View style={styles.modalCard}>
+          <Text style={styles.section}>{title}</Text>
+          {TRANSITIONS.map((t) => (
+            <TouchableOpacity
+              key={t.key}
+              style={[styles.pickRow, active === t.key && styles.pickRowSelected]}
+              onPress={() => onPick(t.key)}
+            >
+              <Text style={styles.pickIcon}>{t.icon}</Text>
+              <Text style={styles.pickLabel}>{t.label}</Text>
+              {active === t.key && <Text style={styles.pickCheck}>✓</Text>}
+            </TouchableOpacity>
+          ))}
+        </View>
+      </TouchableOpacity>
+    </Modal>
+  );
+}
+
+export default function BlueSkyVideoEditor() {
+  const [screen, setScreen] = useState<Screen>("Main");
   const [projectTitle, setProjectTitle] = useState("");
+  const [description, setDescription] = useState("");
   const [clips, setClips] = useState<Clip[]>([]);
-  const [transition, setTransition] = useState("wipeleft");
+  const [selectedClip, setSelectedClip] = useState<number | null>(null);
+  const [gapPicker, setGapPicker] = useState<number | null>(null);
   const [soundTrack, setSoundTrack] = useState<SoundTrack | null>(null);
   const [cover, setCover] = useState<Cover>({ title: "", subtitle: "" });
   const [ending, setEnding] = useState<Ending>(EMPTY_ENDING);
@@ -141,8 +409,8 @@ export default function BlueSkyVideoEditor() {
       if (savedDraft) {
         const d = JSON.parse(savedDraft);
         setProjectTitle(d.projectTitle ?? "");
+        setDescription(d.description ?? "");
         setClips(d.clips ?? []);
-        setTransition(d.transition ?? "wipeleft");
         setSoundTrack(d.soundTrack ?? null);
         setCover(d.cover ?? { title: "", subtitle: "" });
         setEnding(d.ending ?? EMPTY_ENDING);
@@ -158,14 +426,14 @@ export default function BlueSkyVideoEditor() {
       "@bsve_draft",
       JSON.stringify({
         projectTitle,
+        description,
         clips,
-        transition,
         soundTrack,
         cover,
         ending,
       }),
     );
-  }, [loaded, projectTitle, clips, transition, soundTrack, cover, ending]);
+  }, [loaded, projectTitle, description, clips, soundTrack, cover, ending]);
 
   const saveProfile = async (next: Profile) => {
     setProfile(next);
@@ -221,14 +489,37 @@ export default function BlueSkyVideoEditor() {
   const removeClip = (index: number) =>
     setClips((prev) => prev.filter((_, i) => i !== index));
 
-  const moveClip = (index: number, delta: number) =>
+  const moveClipTo = (from: number, to: number) =>
     setClips((prev) => {
-      const target = index + delta;
-      if (target < 0 || target >= prev.length) return prev;
+      if (to < 0 || to >= prev.length || from === to) return prev;
       const next = [...prev];
-      [next[index], next[target]] = [next[target], next[index]];
+      const [moved] = next.splice(from, 1);
+      next.splice(to, 0, moved);
       return next;
     });
+
+  // Sound button: pick a track straight away; if one is already chosen, offer
+  // to replace or remove it.
+  const onSoundPress = () => {
+    if (!soundTrack) {
+      addSoundTrack();
+      return;
+    }
+    Alert.alert("Sound track", `♪ ${soundTrack.name}`, [
+      { text: "Replace", onPress: addSoundTrack },
+      { text: "Remove", style: "destructive", onPress: () => setSoundTrack(null) },
+      { text: "Cancel", style: "cancel" },
+    ]);
+  };
+
+  const openArrange = () => {
+    if (clips.length < 2) {
+      Alert.alert("Add more videos", "Add at least two videos to arrange them and choose transitions.");
+      return;
+    }
+    setSelectedClip(null);
+    setScreen("Arrange");
+  };
 
   // --- Submit ---
   // Only registered users can make videos; unregistered users get a link to register.
@@ -250,9 +541,9 @@ export default function BlueSkyVideoEditor() {
     if (!profile.fname.trim() || !profile.email.trim()) {
       Alert.alert(
         "Profile incomplete",
-        "Enter your first name and email in the Profile tab. Your name and email are used to contact you about your video.",
+        "Enter your first name and email in Profile. Your name and email are used to contact you about your video.",
       );
-      setTab("Profile");
+      setScreen("Profile");
       return;
     }
 
@@ -275,7 +566,8 @@ export default function BlueSkyVideoEditor() {
 
       const form = new FormData();
       form.append("project_title", projectTitle);
-      form.append("transition", transition);
+      form.append("transition", DEFAULT_TRANSITION);
+      form.append("project_description", description);
 
       // Cover and ending default to sensible values so the user can just accept them.
       form.append("cover_title", cover.title.trim() || projectTitle);
@@ -302,6 +594,7 @@ export default function BlueSkyVideoEditor() {
         form.append(`clip_${i}`, new File(clip.uri), clip.name);
         form.append(`clip_text_${i}`, clip.text);
         form.append(`clip_pos_${i}`, clip.position);
+        form.append(`clip_transition_${i}`, clip.transitionAfter ?? "");
       });
 
       if (soundTrack) {
@@ -355,8 +648,42 @@ export default function BlueSkyVideoEditor() {
   };
 
   // --- Views ---
-  const renderClips = () => (
-    <ScrollView style={styles.content}>
+  // One bar of text buttons: +Video, Sound, Cover, Description, Arrange, Profile.
+  const renderToolbar = () => (
+    <View style={styles.toolbar}>
+      <TouchableOpacity style={styles.toolBtn} onPress={addClips}>
+        <Text style={styles.toolBtnText}>+ Video</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.toolBtn} onPress={onSoundPress}>
+        <Text style={styles.toolBtnText}>Sound{soundTrack ? " ✓" : ""}</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.toolBtn} onPress={() => setScreen("Cover")}>
+        <Text style={styles.toolBtnText}>Cover</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.toolBtn} onPress={() => setScreen("Description")}>
+        <Text style={styles.toolBtnText}>Description{description.trim() ? " ✓" : ""}</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.toolBtn} onPress={openArrange}>
+        <Text style={styles.toolBtnText}>Arrange</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={styles.toolBtn} onPress={() => setScreen("Profile")}>
+        <Text style={styles.toolBtnText}>Profile</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
+  // Header for the screens that open from the toolbar.
+  const renderBack = (title: string) => (
+    <View style={styles.backBar}>
+      <TouchableOpacity onPress={() => setScreen("Main")}>
+        <Text style={styles.backBtn}>← Back</Text>
+      </TouchableOpacity>
+      <Text style={styles.backTitle}>{title}</Text>
+    </View>
+  );
+
+  const renderMain = () => (
+    <ScrollView style={styles.content} keyboardShouldPersistTaps="handled">
       <Text style={styles.label}>Project title</Text>
       <TextInput
         style={styles.input}
@@ -369,17 +696,19 @@ export default function BlueSkyVideoEditor() {
         earlier projects replaces that video, and its link stays the same.
       </Text>
 
-      <View style={styles.sectionHeader}>
-        <Text style={styles.section}>Video clips</Text>
-        <TouchableOpacity style={styles.addBtn} onPress={addClips}>
-          <Text style={styles.addBtnText}>+ Add videos</Text>
-        </TouchableOpacity>
-      </View>
+      {renderToolbar()}
+
+      {soundTrack && (
+        <Text style={styles.soundLine} numberOfLines={1}>
+          ♪ {soundTrack.name}
+        </Text>
+      )}
 
       {clips.length === 0 && (
         <Text style={styles.hint}>
-          Add the videos you want in your movie. They play in the order shown
-          here.
+          Tap + Video to add the videos you want in your movie. They play in the
+          order shown here; use Arrange to change the order and choose
+          transitions.
         </Text>
       )}
 
@@ -390,10 +719,10 @@ export default function BlueSkyVideoEditor() {
               {i + 1}. {clip.name}
             </Text>
             <View style={styles.row}>
-              <TouchableOpacity onPress={() => moveClip(i, -1)}>
+              <TouchableOpacity onPress={() => moveClipTo(i, i - 1)}>
                 <Text style={styles.iconBtn}>↑</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={() => moveClip(i, 1)}>
+              <TouchableOpacity onPress={() => moveClipTo(i, i + 1)}>
                 <Text style={styles.iconBtn}>↓</Text>
               </TouchableOpacity>
               <TouchableOpacity onPress={() => removeClip(i)}>
@@ -433,56 +762,73 @@ export default function BlueSkyVideoEditor() {
           </View>
         </View>
       ))}
-
-      <Text style={styles.section}>Transition between clips</Text>
-      <View style={styles.chipRow}>
-        {TRANSITIONS.map((t) => (
-          <TouchableOpacity
-            key={t.key}
-            style={[styles.chip, transition === t.key && styles.chipSelected]}
-            onPress={() => setTransition(t.key)}
-          >
-            <Text
-              style={[
-                styles.chipText,
-                transition === t.key && styles.chipTextSelected,
-              ]}
-            >
-              {t.label}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </View>
     </ScrollView>
   );
 
-  const renderSound = () => (
-    <ScrollView style={styles.content}>
-      <Text style={styles.section}>Sound track</Text>
+  const renderDescription = () => (
+    <ScrollView style={styles.content} keyboardShouldPersistTaps="handled">
       <Text style={styles.hint}>
-        Add music, a song, or a voice recording to play under your video. Most
-        audio and video files work.
+        Describe your project in a few sentences. This helps us write a better
+        cover and wording for your video. It does not appear word for word.
       </Text>
+      <TextInput
+        style={[styles.input, styles.multiline, { height: 160 }]}
+        placeholder="e.g. A weekend trip to the coast with my family"
+        multiline
+        maxLength={1000}
+        value={description}
+        onChangeText={setDescription}
+      />
+    </ScrollView>
+  );
 
-      <TouchableOpacity style={styles.addBtn} onPress={addSoundTrack}>
-        <Text style={styles.addBtnText}>
-          {soundTrack ? "+ Replace sound track" : "+ Add sound track"}
-        </Text>
-      </TouchableOpacity>
-
-      {soundTrack && (
-        <View style={styles.card}>
-          <View style={styles.cardHeader}>
-            <Text style={styles.cardTitle} numberOfLines={1}>
-              ♪ {soundTrack.name}
+  // Horizontal timeline: clips in one line, a narrow gap between each pair.
+  const renderArrange = () => (
+    <View style={styles.content}>
+      <Text style={styles.hint}>
+        Your clips play left to right. Press and hold a clip, then drag it left
+        or right to move it. Tap the space between two clips to choose the
+        transition.
+      </Text>
+      <ArrangeStrip
+        clips={clips}
+        selected={selectedClip}
+        onSelect={setSelectedClip}
+        onMove={moveClipTo}
+        onPickGap={setGapPicker}
+      />
+      {selectedClip !== null && clips[selectedClip] && (
+        <View style={styles.moveRow}>
+          <TouchableOpacity
+            style={styles.addBtn}
+            disabled={selectedClip === 0}
+            onPress={() => {
+              moveClipTo(selectedClip, selectedClip - 1);
+              setSelectedClip(selectedClip - 1);
+            }}
+          >
+            <Text style={[styles.addBtnText, selectedClip === 0 && styles.disabledText]}>
+              ◀ Move left
             </Text>
-            <TouchableOpacity onPress={() => setSoundTrack(null)}>
-              <Text style={[styles.iconBtn, styles.deleteBtn]}>✕</Text>
-            </TouchableOpacity>
-          </View>
+          </TouchableOpacity>
+          <Text style={styles.moveLabel}>Clip {selectedClip + 1}</Text>
+          <TouchableOpacity
+            style={styles.addBtn}
+            disabled={selectedClip === clips.length - 1}
+            onPress={() => {
+              moveClipTo(selectedClip, selectedClip + 1);
+              setSelectedClip(selectedClip + 1);
+            }}
+          >
+            <Text
+              style={[styles.addBtnText, selectedClip === clips.length - 1 && styles.disabledText]}
+            >
+              Move right ▶
+            </Text>
+          </TouchableOpacity>
         </View>
       )}
-    </ScrollView>
+    </View>
   );
 
   const renderCover = () => (
@@ -597,12 +943,48 @@ export default function BlueSkyVideoEditor() {
         </Text>
       </View>
 
-      {tab === "Clips" && renderClips()}
-      {tab === "Sound" && renderSound()}
-      {tab === "Cover" && renderCover()}
-      {tab === "Profile" && renderProfile()}
+      {screen === "Main" && renderMain()}
+      {screen === "Arrange" && (
+        <>
+          {renderBack("Arrange")}
+          {renderArrange()}
+        </>
+      )}
+      {screen === "Cover" && (
+        <>
+          {renderBack("Cover")}
+          {renderCover()}
+        </>
+      )}
+      {screen === "Description" && (
+        <>
+          {renderBack("Description")}
+          {renderDescription()}
+        </>
+      )}
+      {screen === "Profile" && (
+        <>
+          {renderBack("Profile")}
+          {renderProfile()}
+        </>
+      )}
 
-      {lastVideoUrl && (
+      <TransitionPicker
+        visible={gapPicker !== null}
+        title={
+          gapPicker !== null
+            ? `Transition: clip ${gapPicker + 1} → clip ${gapPicker + 2}`
+            : ""
+        }
+        current={gapPicker !== null ? clips[gapPicker]?.transitionAfter : undefined}
+        onPick={(key) => {
+          if (gapPicker !== null) updateClip(gapPicker, { transitionAfter: key });
+          setGapPicker(null);
+        }}
+        onClose={() => setGapPicker(null)}
+      />
+
+      {(screen === "Main" || screen === "Arrange") && lastVideoUrl && (
         <TouchableOpacity onPress={() => openVideoIfReady(lastVideoUrl)}>
           <Text style={styles.lastLink}>
             Your last video — tap to check or open: {lastVideoUrl.url}
@@ -610,6 +992,7 @@ export default function BlueSkyVideoEditor() {
         </TouchableOpacity>
       )}
 
+      {(screen === "Main" || screen === "Arrange") && (
       <TouchableOpacity
         style={[styles.doneBtn, uploading && styles.doneBtnDisabled]}
         onPress={handleDone}
@@ -621,20 +1004,8 @@ export default function BlueSkyVideoEditor() {
           <Text style={styles.doneBtnText}>Done — make my video</Text>
         )}
       </TouchableOpacity>
+      )}
 
-      <View style={styles.tabBar}>
-        {(["Clips", "Sound", "Cover", "Profile"] as const).map((t) => (
-          <TouchableOpacity
-            key={t}
-            style={styles.tab}
-            onPress={() => setTab(t)}
-          >
-            <Text style={[styles.tabText, tab === t && styles.tabTextActive]}>
-              {t}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </View>
     </KeyboardAvoidingView>
   );
 }
@@ -722,6 +1093,95 @@ const styles = StyleSheet.create({
     marginHorizontal: 16,
     marginTop: 8,
   },
+  toolbar: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    marginTop: 4,
+    marginBottom: 6,
+  },
+  toolBtn: {
+    backgroundColor: "#e3f0fb",
+    borderRadius: 8,
+    paddingVertical: 9,
+    paddingHorizontal: 11,
+    marginRight: 6,
+    marginBottom: 6,
+  },
+  toolBtnText: { color: "#1976d2", fontWeight: "700", fontSize: 14 },
+  soundLine: { color: "#5a6672", fontSize: 13, marginBottom: 6 },
+  backBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    backgroundColor: "#fff",
+    borderBottomWidth: 1,
+    borderBottomColor: "#e6ebf0",
+  },
+  backBtn: { color: "#1976d2", fontWeight: "700", fontSize: 15, marginRight: 16 },
+  backTitle: { fontSize: 16, fontWeight: "700", color: "#123" },
+  strip: { flexGrow: 0, marginTop: 6 },
+  stripContent: { paddingVertical: 14, paddingHorizontal: 4, alignItems: "flex-start" },
+  unit: { flexDirection: "row", alignItems: "center", width: STRIDE },
+  tile: {
+    width: TILE_W,
+    height: TILE_H,
+    borderRadius: 10,
+    backgroundColor: "#fff",
+    borderWidth: 2,
+    borderColor: "#e6ebf0",
+    overflow: "hidden",
+  },
+  tileSelected: { borderColor: "#1976d2" },
+  tileImg: { width: "100%", height: 90 },
+  tilePlain: { backgroundColor: "#dfe7ee", alignItems: "center", justifyContent: "center" },
+  tileNum: {
+    position: "absolute",
+    top: 4,
+    left: 4,
+    backgroundColor: "#1976d2",
+    borderRadius: 10,
+    minWidth: 20,
+    height: 20,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  tileNumText: { color: "#fff", fontSize: 12, fontWeight: "700" },
+  tileName: { fontSize: 11, color: "#5a6672", paddingHorizontal: 5, paddingTop: 4 },
+  gap: {
+    width: GAP_W,
+    height: TILE_H,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  gapIcon: { fontSize: 20, color: "#1976d2" },
+  gapIconDefault: { color: "#9db3c7" },
+  moveRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginTop: 8,
+  },
+  moveLabel: { color: "#5a6672", fontWeight: "600" },
+  disabledText: { color: "#b0bcc7" },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.4)",
+    justifyContent: "center",
+    padding: 24,
+  },
+  modalCard: { backgroundColor: "#fff", borderRadius: 12, padding: 16 },
+  pickRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 12,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+  },
+  pickRowSelected: { backgroundColor: "#e3f0fb" },
+  pickIcon: { fontSize: 20, width: 34, color: "#1976d2" },
+  pickLabel: { flex: 1, fontSize: 16, color: "#123" },
+  pickCheck: { color: "#1976d2", fontSize: 18, fontWeight: "700" },
   doneBtn: {
     backgroundColor: "#1976d2",
     margin: 16,
@@ -731,14 +1191,5 @@ const styles = StyleSheet.create({
   },
   doneBtnDisabled: { backgroundColor: "#8fb8dd" },
   doneBtnText: { color: "#fff", fontSize: 16, fontWeight: "700" },
-  tabBar: {
-    flexDirection: "row",
-    borderTopWidth: 1,
-    borderTopColor: "#e0e6ec",
-    backgroundColor: "#fff",
-    paddingBottom: 20,
-  },
   tab: { flex: 1, alignItems: "center", paddingVertical: 12 },
-  tabText: { color: "#8a97a3", fontSize: 13 },
-  tabTextActive: { color: "#1976d2", fontWeight: "700" },
 });

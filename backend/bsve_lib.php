@@ -109,6 +109,7 @@ function bsve_default_plan(array $job): array
             'text'         => $clip['text'],
             'position'     => $clip['position'],
             'font_size'    => 40,
+            'transition_after' => $clip['transition_after'] ?? '',
         ];
     }
 
@@ -216,7 +217,10 @@ Rules:
   given.
 - Honour the user's requested caption position unless it would collide with the
   meaning of the shot; the user's choice is a strong default.
-- Honour the user's requested transition style. Choose its duration: shorter
+- project_description is background the user wrote about the project. Use it
+  only to inform the cover subtitle and wording; never invent facts from it.
+- Honour the user's requested transition style (a user's per-clip choices are
+  applied separately, so just pick the default style and duration). Choose its duration: shorter
   (0.4-0.8s) for short or fast-cut clips, longer (1-1.5s) for slow scenic ones.
   The transition must be shorter than the shortest clip.
 - font_size: 32-56. Larger for short captions, smaller for long ones.
@@ -234,6 +238,7 @@ SYS;
 
     $userMessage = json_encode([
         'project_title'   => $job['project_title'],
+        'project_description' => $job['description'] ?? '',
         'requested_transition' => $job['transition'],
         'cover'           => $job['cover'],
         'ending'          => $job['ending'],
@@ -307,6 +312,8 @@ function bsve_validate_plan(array $raw, array $job): array
             'text'         => bsve_cut(trim((string) ($c['text'] ?? '')), 120),
             'position'     => $position,
             'font_size'    => (int) bsve_clamp((float) ($c['font_size'] ?? 40), 20, 72),
+            // The user's own per-gap choice always wins over the model's.
+            'transition_after' => $job['clips'][$idx]['transition_after'] ?? '',
         ];
     }
 
@@ -319,6 +326,7 @@ function bsve_validate_plan(array $raw, array $job): array
                 'text'         => bsve_cut($job['clips'][$i]['text'], 120),
                 'position'     => $job['clips'][$i]['position'],
                 'font_size'    => 40,
+                'transition_after' => $job['clips'][$i]['transition_after'] ?? '',
             ];
         }
     }
@@ -543,11 +551,21 @@ function bsve_build_ffmpeg_args(array $plan, array $job, string $workDir, string
     // grows by (next segment - transition) each time, and the next crossfade
     // starts `transition` seconds before the running end.
     $t = $plan['transition']['duration_sec'];
-    $style = $plan['transition']['style'];
+    $defaultStyle = $plan['transition']['style'];
 
     [$prevLabel, $running] = $segments[0];
     for ($i = 1; $i < count($segments); $i++) {
         [$label, $dur] = $segments[$i];
+        // Segments are: cover, clip 1..N, ending. Segment $i (2..N) follows
+        // plan clip $i-2, so that clip's own "transition after" applies;
+        // everything else (cover, ending) uses the default style.
+        $style = $defaultStyle;
+        $prevClip = $plan['clips'][$i - 2] ?? null;
+        // Only gaps between two clips: the last clip's gap leads to the ending card.
+        if ($i >= 2 && $i <= count($plan['clips']) && $prevClip !== null
+            && in_array($prevClip['transition_after'] ?? '', BSVE_TRANSITIONS, true)) {
+            $style = $prevClip['transition_after'];
+        }
         $offset = $running - $t;
         $outLabel = 'x' . $i;
         $filters[] = sprintf(
