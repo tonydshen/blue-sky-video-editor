@@ -2,10 +2,20 @@
 /**
  * bsve_upload.php - Blue Sky Video Editor upload receiver.
  *
- * Accepts the clips, captions, transition, sound track, cover and ending from
- * the mobile app, writes them into a job directory, and queues the job. The
- * render itself happens in bsve_worker.php, because it takes minutes; the app
- * gets an immediate acknowledgement and the finished link arrives by email.
+ * The app uploads in steps, so no single request has to carry (or hold in
+ * memory) hundreds of megabytes of video:
+ *
+ *   action=check_user  is this email registered?
+ *   action=start       create the job from the profile, titles, captions and
+ *                      transitions; returns job_id, token and the video's URL
+ *   action=file        one request per file (a clip or the sound track),
+ *                      streamed from the phone; fields: job_id, token, kind,
+ *                      index, name, and the file itself in the "file" part
+ *   action=finish      verify every file arrived, then queue the job
+ *
+ * The render itself happens in bsve_worker.php, because it takes minutes.
+ * The worker only picks up jobs whose status is "queued", so a job that is
+ * still uploading (or was abandoned) is never rendered.
  */
 
 ini_set('display_errors', '0');
@@ -37,6 +47,111 @@ function bsve_post(string $key, string $default = ''): string
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST') {
     bsve_fail('POST required.', 405);
+}
+
+// --- Steps that continue an existing job (identified by job_id + token). ---
+$action = bsve_post('action', 'start');
+
+/** Loads a job that is still uploading; fails unless the token matches. */
+function bsve_open_upload_job(string $jobId, string $token): array
+{
+    if (!preg_match('/^\d{8}-\d{6}-[0-9a-f]{16}$/', $jobId)) {
+        bsve_fail('Invalid job id.');
+    }
+    $file = BSVE_WORK_DIR . $jobId . '/job.json';
+    $job = is_file($file) ? json_decode((string) file_get_contents($file), true) : null;
+    if (!is_array($job)) {
+        bsve_fail('Upload not found. Please start again.', 404);
+    }
+    if (!hash_equals((string) ($job['upload_token'] ?? ''), $token)) {
+        bsve_fail('Upload not authorized.', 403);
+    }
+    if (($job['status'] ?? '') !== 'uploading') {
+        bsve_fail('This upload is already complete.', 409);
+    }
+    return $job;
+}
+
+if ($action === 'file' || $action === 'finish') {
+    $jobId = bsve_post('job_id');
+    $jobDir = BSVE_WORK_DIR . $jobId;
+
+    // post_max_size / upload_max_filesize exceeded: PHP drops the whole body.
+    if ($_POST === [] && $_FILES === [] && (int) ($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+        bsve_fail('That file is larger than this server accepts. Try a shorter or smaller video.', 413);
+    }
+
+    // One request at a time per job, so the job.json updates never overlap.
+    $job = bsve_open_upload_job($jobId, bsve_post('token'));
+    $lock = fopen($jobDir . '/.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX)) {
+        bsve_fail('Could not lock the upload.', 500);
+    }
+    $job = bsve_open_upload_job($jobId, bsve_post('token'));   // re-read under the lock
+
+    if ($action === 'file') {
+        $kind  = bsve_post('kind');
+        $index = (int) bsve_post('index', '0');
+        $name  = bsve_post('name', 'file');
+        $upload = $_FILES['file'] ?? null;
+
+        if (!$upload || $upload['error'] !== UPLOAD_ERR_OK) {
+            $code = $upload['error'] ?? -1;
+            bsve_fail(
+                in_array($code, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+                    ? 'That file is larger than this server accepts. Try a shorter or smaller video.'
+                    : "The file did not upload correctly (code {$code}). Please try again.",
+                $code === UPLOAD_ERR_INI_SIZE ? 413 : 400
+            );
+        }
+        if ($upload['size'] > BSVE_MAX_FILE_MB * 1024 * 1024) {
+            bsve_fail('That file is larger than ' . BSVE_MAX_FILE_MB . ' MB.', 413);
+        }
+
+        $srcDir = $jobDir . '/src';
+        if ($kind === 'clip' && $index >= 0 && $index < count($job['clips'])) {
+            $dest = $srcDir . '/' . sprintf('clip_%02d_', $index) . bsve_safe_name($name);
+            if (!move_uploaded_file($upload['tmp_name'], $dest)) {
+                bsve_fail("Could not store clip {$index}.", 500);
+            }
+            $job['clips'][$index]['path'] = $dest;
+            $job['clips'][$index]['name'] = $name;
+        } elseif ($kind === 'sound' && !empty($job['expect_soundtrack'])) {
+            $dest = $srcDir . '/audio_' . bsve_safe_name($name);
+            if (!move_uploaded_file($upload['tmp_name'], $dest)) {
+                bsve_fail('Could not store the sound track.', 500);
+            }
+            $job['soundtrack'] = ['path' => $dest, 'name' => $name];
+        } else {
+            bsve_fail('Unexpected file.');
+        }
+
+        bsve_save($job);
+        echo json_encode(['ok' => true]);
+        exit;
+    }
+
+    // action === 'finish': everything announced at "start" must have arrived.
+    foreach ($job['clips'] as $i => $clip) {
+        if (empty($clip['path']) || !is_file($clip['path'])) {
+            bsve_fail('Clip ' . ($i + 1) . ' did not arrive. Please try again.');
+        }
+    }
+    if (!empty($job['expect_soundtrack']) && empty($job['soundtrack'])) {
+        bsve_fail('The sound track did not arrive. Please try again.');
+    }
+    unset($job['upload_token'], $job['expect_soundtrack']);
+    $job['status'] = 'queued';
+    $job['queued_at'] = date('c');
+    bsve_save($job);
+    echo json_encode([
+        'ok'      => true,
+        'job_id'  => $job['job_id'],
+        'url'     => bsve_video_url($job),
+        'action'  => !empty($job['is_update']) ? 'updated' : 'created',
+        'message' => 'Your video is being edited. The link works once editing finishes.',
+    ]);
+    exit;
 }
 
 // --- Profile and registration. ---
@@ -83,7 +198,7 @@ $fname = $customer['first_name'];
 $lname = $customer['last_name'];
 $userDir = bsve_user_dir_name($customer);
 
-// --- Clips. ---
+// --- action=start: create the job. The files follow, one request each. ---
 $clipCount = (int) bsve_post('clip_count', '0');
 if ($clipCount < 1) {
     bsve_fail('Add at least one video clip.');
@@ -92,35 +207,17 @@ if ($clipCount > BSVE_MAX_CLIPS) {
     bsve_fail('Too many clips. The limit is ' . BSVE_MAX_CLIPS . '.');
 }
 
-// --- Create the job directory. ---
-// This lives under BSVE_WORK_DIR, outside the web root: it holds the raw
-// uploads and job.json (name, email, phone, IP), none of which may be served
-// over HTTP. Only the finished MP4 is published, by the worker.
+// The job directory lives under BSVE_WORK_DIR, outside the web root: it holds
+// the raw uploads and job.json (name, email, phone, IP), none of which may be
+// served over HTTP. Only the finished MP4 is published, by the worker.
 $jobId  = date('Ymd-His') . '-' . bin2hex(random_bytes(8));
 $jobDir = BSVE_WORK_DIR . $jobId;
-$srcDir = $jobDir . '/src';
-
-if (!mkdir($srcDir, 0750, true) && !is_dir($srcDir)) {
+if (!mkdir($jobDir . '/src', 0750, true) && !is_dir($jobDir . '/src')) {
     bsve_fail('Could not create the job directory on the server.', 500);
 }
 
-$maxBytes = BSVE_MAX_FILE_MB * 1024 * 1024;
-
 $clips = [];
 for ($i = 0; $i < $clipCount; $i++) {
-    $field = "clip_{$i}";
-    if (!isset($_FILES[$field]) || $_FILES[$field]['error'] !== UPLOAD_ERR_OK) {
-        bsve_fail("Clip {$i} did not upload correctly.");
-    }
-    if ($_FILES[$field]['size'] > $maxBytes) {
-        bsve_fail("Clip {$i} is larger than " . BSVE_MAX_FILE_MB . ' MB.');
-    }
-
-    $dest = $srcDir . '/' . sprintf('clip_%02d_', $i) . bsve_safe_name($_FILES[$field]['name']);
-    if (!move_uploaded_file($_FILES[$field]['tmp_name'], $dest)) {
-        bsve_fail("Could not store clip {$i}.", 500);
-    }
-
     $position = bsve_post("clip_pos_{$i}", 'bottom');
     if (!in_array($position, ['top', 'bottom', 'left', 'right'], true)) {
         $position = 'bottom';
@@ -133,26 +230,14 @@ for ($i = 0; $i < $clipCount; $i++) {
     }
 
     $clips[] = [
-        'index'        => $i,
+        'index'            => $i,
+        'name'             => bsve_cut(bsve_post("clip_name_{$i}"), 150),
         'transition_after' => $transitionAfter,
-        'path'         => $dest,
-        'text'         => bsve_cut(bsve_post("clip_text_{$i}"), 200),
-        'position'     => $position,
-        'duration_sec' => 0.0,   // measured by the worker
+        'path'             => null,   // set when the file arrives
+        'text'             => bsve_cut(bsve_post("clip_text_{$i}"), 200),
+        'position'         => $position,
+        'duration_sec'     => 0.0,    // measured by the worker
     ];
-}
-
-// --- Optional sound track: music, a song, or a recording. ---
-$soundtrack = null;
-if (isset($_FILES['soundtrack']) && $_FILES['soundtrack']['error'] === UPLOAD_ERR_OK) {
-    if ($_FILES['soundtrack']['size'] > $maxBytes) {
-        bsve_fail('The sound track is larger than ' . BSVE_MAX_FILE_MB . ' MB.');
-    }
-    $dest = $srcDir . '/audio_' . bsve_safe_name($_FILES['soundtrack']['name']);
-    if (!move_uploaded_file($_FILES['soundtrack']['tmp_name'], $dest)) {
-        bsve_fail('Could not store the sound track.', 500);
-    }
-    $soundtrack = ['path' => $dest, 'name' => $_FILES['soundtrack']['name']];
 }
 
 // --- Find or create the project. ---
@@ -166,21 +251,25 @@ try {
     bsve_fail('Could not save your project. Please try again.', 500);
 }
 
-// --- The job record the worker will pick up. ---
+$uploadToken = bin2hex(random_bytes(16));
+
+// --- The job record. Status stays "uploading" until action=finish. ---
 $job = [
-    'job_id'        => $jobId,
-    'customer_id'   => (int) $customer['id'],
-    'user_dir'      => $userDir,
+    'job_id'         => $jobId,
+    'customer_id'    => (int) $customer['id'],
+    'user_dir'       => $userDir,
     'project_folder' => $project['folder'],
-    'is_update'     => $project['is_update'],
-    'status'        => 'queued',
-    'created_at'    => date('c'),
-    'project_title' => $projectTitle,
-    'transition'    => in_array(bsve_post('transition'), BSVE_TRANSITIONS, true) ? bsve_post('transition') : 'wipeleft',
-    'description'   => bsve_cut(bsve_post('project_description'), 1000),
-    'clips'         => $clips,
-    'soundtrack'    => $soundtrack,
-    'cover'         => [
+    'is_update'      => $project['is_update'],
+    'status'         => 'uploading',
+    'upload_token'   => $uploadToken,
+    'created_at'     => date('c'),
+    'project_title'  => $projectTitle,
+    'transition'     => in_array(bsve_post('transition'), BSVE_TRANSITIONS, true) ? bsve_post('transition') : 'wipeleft',
+    'description'    => bsve_cut(bsve_post('project_description'), 1000),
+    'clips'          => $clips,
+    'expect_soundtrack' => bsve_post('has_soundtrack') === '1',
+    'soundtrack'     => null,
+    'cover'          => [
         'title'    => bsve_cut(bsve_post('cover_title'), 100),
         'subtitle' => bsve_cut(bsve_post('cover_subtitle'), 120),
     ],
@@ -203,15 +292,12 @@ if ($job['cover']['title'] === '') {
     $job['cover']['title'] = $job['project_title'] !== '' ? $job['project_title'] : 'My Video';
 }
 
-file_put_contents(
-    $jobDir . '/job.json',
-    json_encode($job, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
-);
+bsve_save($job);
 
 echo json_encode([
-    'ok'      => true,
-    'job_id'  => $jobId,
-    'url'     => bsve_video_url($job),
-    'action'  => $project['is_update'] ? 'updated' : 'created',
-    'message' => 'Your video is being edited. The link works once editing finishes.',
+    'ok'     => true,
+    'job_id' => $jobId,
+    'token'  => $uploadToken,
+    'url'    => bsve_video_url($job),
+    'action' => $project['is_update'] ? 'updated' : 'created',
 ]);

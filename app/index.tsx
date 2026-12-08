@@ -1,6 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as DocumentPicker from "expo-document-picker";
-import { File } from "expo-file-system";
+import { File, UploadType } from "expo-file-system";
 import { fetch } from "expo/fetch";
 import * as ImagePicker from "expo-image-picker";
 import * as VideoThumbnails from "expo-video-thumbnails";
@@ -59,6 +58,93 @@ async function openVideoIfReady(video: LastVideo) {
   }
 }
 
+// --- Upload helpers ---
+// Files go up one request each, streamed from disk by the native uploader.
+// (Putting every file in one fetch() FormData makes the app build the whole
+// multipart body in memory, which crashes the app on large videos.)
+const fmtSize = (bytes?: number) =>
+  bytes === undefined || bytes === null
+    ? ""
+    : bytes >= 1048576
+      ? `${(bytes / 1048576).toFixed(1)} MB`
+      : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+
+const fmtDur = (ms?: number) => {
+  if (!ms) return "";
+  const s = Math.round(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+
+const fileNameFromUri = (uri: string) => {
+  try {
+    return decodeURIComponent(uri.split("?")[0].split("/").pop() || "file");
+  } catch {
+    return "file";
+  }
+};
+
+const guessMime = (name: string, fallback: string) => {
+  const ext = name.toLowerCase().split(".").pop() ?? "";
+  const map: Record<string, string> = {
+    mp4: "video/mp4", m4v: "video/mp4", mov: "video/quicktime", "3gp": "video/3gpp",
+    mp3: "audio/mpeg", m4a: "audio/mp4", aac: "audio/aac", wav: "audio/wav",
+    ogg: "audio/ogg", flac: "audio/flac",
+  };
+  return map[ext] ?? fallback;
+};
+
+// Small requests (no files): returns the server's JSON, or throws a readable error.
+async function postFields(fields: Record<string, string>) {
+  const form = new FormData();
+  for (const [k, v] of Object.entries(fields)) form.append(k, v);
+  const res = await fetch(UPLOAD_URL, { method: "POST", body: form });
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`The server sent an unexpected reply (HTTP ${res.status}).`);
+  }
+}
+
+// One file, streamed. Retries a couple of times on network trouble.
+async function uploadOneFile(
+  uri: string,
+  mimeType: string,
+  fields: Record<string, string>,
+  onProgress: (fraction: number) => void,
+) {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const result = await new File(uri).upload(UPLOAD_URL, {
+        uploadType: UploadType.MULTIPART,
+        fieldName: "file",
+        mimeType,
+        parameters: fields,
+        onProgress: ({ bytesSent, totalBytes }) =>
+          onProgress(totalBytes > 0 ? bytesSent / totalBytes : 0),
+      });
+      let json: any;
+      try {
+        json = JSON.parse(result.body);
+      } catch {
+        throw new Error(
+          result.status === 413
+            ? "That file is larger than the server accepts."
+            : `The server sent an unexpected reply (HTTP ${result.status}).`,
+        );
+      }
+      if (!json.ok) throw new Error(json.error ?? `Upload failed (HTTP ${result.status}).`);
+      return;
+    } catch (e) {
+      lastError = e;
+      const retryable = !(e instanceof Error) || /network|timeout|connection|failed to connect|reset|unable to upload|socket/i.test(e.message);
+      if (!retryable || attempt === 3) break;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Upload failed.");
+}
+
 // --- Types ---
 type Position = "top" | "bottom" | "left" | "right";
 
@@ -67,6 +153,8 @@ interface Clip {
   name: string;
   text: string;
   position: Position;
+  size?: number; // bytes, as reported by the picker
+  durationMs?: number;
   // Transition into the NEXT clip (a TRANSITIONS key); unset = the default.
   transitionAfter?: string;
 }
@@ -77,6 +165,7 @@ interface SoundTrack {
   uri: string;
   name: string;
   mimeType: string;
+  size?: number;
 }
 
 interface Cover {
@@ -395,6 +484,7 @@ export default function BlueSkyVideoEditor() {
     phone: "",
   });
   const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [lastVideoUrl, setLastVideoUrl] = useState<LastVideo | null>(null);
 
@@ -457,28 +547,42 @@ export default function BlueSkyVideoEditor() {
     });
     if (result.canceled) return;
 
-    const added: Clip[] = result.assets.map((a, i) => ({
+    const added: Clip[] = result.assets.map((a) => ({
       uri: a.uri,
-      name: a.fileName ?? `clip_${Date.now()}_${i}.mp4`,
+      // The file name the user picked (falls back to the name in the path).
+      name: a.fileName || fileNameFromUri(a.uri),
       text: "",
       position: "bottom",
+      size: a.fileSize,
+      durationMs: a.duration ?? undefined,
     }));
     setClips((prev) => [...prev, ...added]);
   };
 
   const addSoundTrack = async () => {
     // Accept common audio types, and video files the user wants the audio from.
-    const result = await DocumentPicker.getDocumentAsync({
-      type: ["audio/*", "video/*"],
-      copyToCacheDirectory: true,
-    });
-    if (result.canceled) return;
-    const a = result.assets[0];
-    setSoundTrack({
-      uri: a.uri,
-      name: a.name,
-      mimeType: a.mimeType ?? "application/octet-stream",
-    });
+    // expo-file-system's own picker (ACTION_OPEN_DOCUMENT) gives the app a
+    // read grant it can use later for the upload, and keeps it across restarts.
+    // The other picker's URIs were refused with "Permission Denial".
+    try {
+      const picked = await File.pickFileAsync({
+        mimeTypes: ["audio/*", "video/*"],
+      });
+      if (picked.canceled) return;
+      const f = picked.result;
+      let size: number | undefined;
+      try {
+        size = f.size ?? undefined;
+      } catch {
+        size = undefined;
+      }
+      setSoundTrack({ uri: f.uri, name: f.name, mimeType: "", size });
+    } catch (e: unknown) {
+      Alert.alert(
+        "Could not add sound",
+        e instanceof Error ? e.message : "Please try another file.",
+      );
+    }
   };
 
   const updateClip = (index: number, patch: Partial<Clip>) =>
@@ -564,57 +668,83 @@ export default function BlueSkyVideoEditor() {
         return;
       }
 
-      const form = new FormData();
-      form.append("project_title", projectTitle);
-      form.append("transition", DEFAULT_TRANSITION);
-      form.append("project_description", description);
-
-      // Cover and ending default to sensible values so the user can just accept them.
-      form.append("cover_title", cover.title.trim() || projectTitle);
-      form.append("cover_subtitle", cover.subtitle);
-      form.append("ending_message", ending.message.trim() || "Thanks for watching!");
-      form.append(
-        "ending_credits",
-        ending.credits.trim() || `${profile.fname} ${profile.lname}`.trim(),
-      );
-      form.append(
-        "ending_copyright",
-        ending.copyright.trim() ||
+      // Step 1: create the job (text only; no files yet).
+      const fields: Record<string, string> = {
+        action: "start",
+        project_title: projectTitle,
+        transition: DEFAULT_TRANSITION,
+        project_description: description,
+        // Cover and ending default to sensible values so the user can just accept them.
+        cover_title: cover.title.trim() || projectTitle,
+        cover_subtitle: cover.subtitle,
+        ending_message: ending.message.trim() || "Thanks for watching!",
+        ending_credits:
+          ending.credits.trim() || `${profile.fname} ${profile.lname}`.trim(),
+        ending_copyright:
+          ending.copyright.trim() ||
           `© ${new Date().getFullYear()} ${profile.fname} ${profile.lname}`.trim(),
-      );
-      form.append("ending_disclaimer", ending.disclaimer);
-
-      form.append("fname", profile.fname);
-      form.append("lname", profile.lname);
-      form.append("email", profile.email.trim());
-      form.append("phone", profile.phone);
-
-      form.append("clip_count", String(clips.length));
+        ending_disclaimer: ending.disclaimer,
+        fname: profile.fname,
+        lname: profile.lname,
+        email: profile.email.trim(),
+        phone: profile.phone,
+        clip_count: String(clips.length),
+        has_soundtrack: soundTrack ? "1" : "0",
+      };
       clips.forEach((clip, i) => {
-        form.append(`clip_${i}`, new File(clip.uri), clip.name);
-        form.append(`clip_text_${i}`, clip.text);
-        form.append(`clip_pos_${i}`, clip.position);
-        form.append(`clip_transition_${i}`, clip.transitionAfter ?? "");
+        fields[`clip_name_${i}`] = clip.name;
+        fields[`clip_text_${i}`] = clip.text;
+        fields[`clip_pos_${i}`] = clip.position;
+        fields[`clip_transition_${i}`] = clip.transitionAfter ?? "";
       });
 
-      if (soundTrack) {
-        form.append("soundtrack", new File(soundTrack.uri), soundTrack.name);
-      }
-
-      const response = await fetch(UPLOAD_URL, {
-        method: "POST",
-        body: form,
-        headers: { "X-Requested-With": "XMLHttpRequest" },
-      });
-      const result = await response.json();
-
-      if (!result.ok) {
-        if (result.registered === false && result.register_url) {
-          askToRegister(result.register_url);
+      setProgress("Starting…");
+      const started = await postFields(fields);
+      if (!started.ok) {
+        if (started.registered === false && started.register_url) {
+          askToRegister(started.register_url);
           return;
         }
-        throw new Error(result.error ?? "Upload failed.");
+        throw new Error(started.error ?? "Could not start the upload.");
       }
+      const auth = { job_id: String(started.job_id), token: String(started.token) };
+
+      // Step 2: each file in its own streamed request.
+      const total = clips.length + (soundTrack ? 1 : 0);
+      for (let i = 0; i < clips.length; i++) {
+        const clip = clips[i];
+        const label = `Uploading ${i + 1} of ${total}: ${clip.name}`;
+        setProgress(label);
+        try {
+          await uploadOneFile(
+            clip.uri,
+            guessMime(clip.name, "video/mp4"),
+            { action: "file", kind: "clip", index: String(i), name: clip.name, ...auth },
+            (f) => setProgress(`${label} — ${Math.round(f * 100)}%`),
+          );
+        } catch (e) {
+          throw new Error(`${clip.name}: ${e instanceof Error ? e.message : "upload failed"}`);
+        }
+      }
+      if (soundTrack) {
+        const label = `Uploading ${total} of ${total}: ${soundTrack.name}`;
+        setProgress(label);
+        try {
+          await uploadOneFile(
+            soundTrack.uri,
+            guessMime(soundTrack.name, "audio/mpeg"),
+            { action: "file", kind: "sound", index: "0", name: soundTrack.name, ...auth },
+            (f) => setProgress(`${label} — ${Math.round(f * 100)}%`),
+          );
+        } catch (e) {
+          throw new Error(`${soundTrack.name}: ${e instanceof Error ? e.message : "upload failed"}`);
+        }
+      }
+
+      // Step 3: tell the server everything arrived, so it can start editing.
+      setProgress("Finishing…");
+      const result = await postFields({ action: "finish", ...auth });
+      if (!result.ok) throw new Error(result.error ?? "Could not finish the upload.");
 
       const url: string = result.url;
       const video: LastVideo = { url, jobId: String(result.job_id) };
@@ -644,6 +774,7 @@ export default function BlueSkyVideoEditor() {
       );
     } finally {
       setUploading(false);
+      setProgress("");
     }
   };
 
@@ -699,8 +830,9 @@ export default function BlueSkyVideoEditor() {
       {renderToolbar()}
 
       {soundTrack && (
-        <Text style={styles.soundLine} numberOfLines={1}>
+        <Text style={styles.soundLine} numberOfLines={2}>
           ♪ {soundTrack.name}
+          {soundTrack.size ? ` · ${fmtSize(soundTrack.size)}` : ""}
         </Text>
       )}
 
@@ -715,7 +847,7 @@ export default function BlueSkyVideoEditor() {
       {clips.map((clip, i) => (
         <View key={`${clip.uri}-${i}`} style={styles.card}>
           <View style={styles.cardHeader}>
-            <Text style={styles.cardTitle} numberOfLines={1}>
+            <Text style={styles.cardTitle} numberOfLines={2}>
               {i + 1}. {clip.name}
             </Text>
             <View style={styles.row}>
@@ -730,6 +862,10 @@ export default function BlueSkyVideoEditor() {
               </TouchableOpacity>
             </View>
           </View>
+
+          <Text style={styles.fileMeta} numberOfLines={1}>
+            {[fmtSize(clip.size), fmtDur(clip.durationMs)].filter(Boolean).join(" · ")}
+          </Text>
 
           <TextInput
             style={styles.input}
@@ -999,7 +1135,12 @@ export default function BlueSkyVideoEditor() {
         disabled={uploading}
       >
         {uploading ? (
-          <ActivityIndicator color="#fff" />
+          <View style={styles.progressRow}>
+            <ActivityIndicator color="#fff" />
+            <Text style={styles.progressText} numberOfLines={2}>
+              {progress}
+            </Text>
+          </View>
         ) : (
           <Text style={styles.doneBtnText}>Done — make my video</Text>
         )}
@@ -1182,6 +1323,9 @@ const styles = StyleSheet.create({
   pickIcon: { fontSize: 20, width: 34, color: "#1976d2" },
   pickLabel: { flex: 1, fontSize: 16, color: "#123" },
   pickCheck: { color: "#1976d2", fontSize: 18, fontWeight: "700" },
+  progressRow: { flexDirection: "row", alignItems: "center", paddingHorizontal: 12 },
+  progressText: { color: "#fff", marginLeft: 10, flexShrink: 1, fontSize: 13 },
+  fileMeta: { fontSize: 12, color: "#78868f", marginBottom: 8 },
   doneBtn: {
     backgroundColor: "#1976d2",
     margin: 16,

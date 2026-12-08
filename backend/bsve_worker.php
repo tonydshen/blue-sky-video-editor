@@ -59,6 +59,34 @@ if (!flock($lock, LOCK_EX | LOCK_NB)) {
     exit(0);   // another run genuinely holds the lock; nothing to do
 }
 
+/**
+ * Delete jobs that were started but never finished uploading (the user lost
+ * signal or closed the app). They hold raw clips that would otherwise fill the
+ * disk. Anything "uploading" for over a day is abandoned.
+ */
+function bsve_remove_tree(string $dir): void
+{
+    foreach (scandir($dir) ?: [] as $entry) {
+        if ($entry === '.' || $entry === '..') {
+            continue;
+        }
+        $path = $dir . '/' . $entry;
+        is_dir($path) && !is_link($path) ? bsve_remove_tree($path) : @unlink($path);
+    }
+    @rmdir($dir);
+}
+
+function bsve_clean_abandoned_uploads(): void
+{
+    foreach (glob(BSVE_WORK_DIR . '*/job.json') ?: [] as $file) {
+        $job = json_decode((string) file_get_contents($file), true);
+        if (is_array($job) && ($job['status'] ?? '') === 'uploading'
+            && strtotime($job['created_at'] ?? 'now') < time() - 86400) {
+            bsve_remove_tree(dirname($file));
+        }
+    }
+}
+
 /** Load every job we should process, oldest first. */
 function bsve_pending_jobs(?string $onlyJob): array
 {
@@ -80,14 +108,6 @@ function bsve_pending_jobs(?string $onlyJob): array
     }
     usort($jobs, static fn ($a, $b) => strcmp($a['created_at'], $b['created_at']));
     return $jobs;
-}
-
-function bsve_save(array $job): void
-{
-    file_put_contents(
-        BSVE_WORK_DIR . $job['job_id'] . '/job.json',
-        json_encode($job, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
-    );
 }
 
 /**
@@ -134,6 +154,8 @@ function bsve_email_failure(array $job, string $reason): void
 }
 
 $secrets = bsve_secrets();
+
+bsve_clean_abandoned_uploads();
 
 foreach (bsve_pending_jobs($onlyJob) as $job) {
     $jobId  = $job['job_id'];

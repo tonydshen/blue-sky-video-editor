@@ -765,3 +765,12 @@ function bsve_video_url(array $job): string
     return BSVE_PUB_URL . ($job['user_dir'] ?? $job['job_id']) . '/'
         . rawurlencode(bsve_video_slug($job)) . '/' . rawurlencode(bsve_video_slug($job) . '.mp4');
 }
+
+/** Writes job.json (the job's private record). */
+function bsve_save(array $job): void
+{
+    file_put_contents(
+        BSVE_WORK_DIR . $job['job_id'] . '/job.json',
+        json_encode($job, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES)
+    );
+}

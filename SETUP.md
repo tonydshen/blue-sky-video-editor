@@ -250,3 +250,13 @@ for cost, change `BSVE_MODEL` in `bsve_config.php` to `claude-sonnet-5`.
   link; any other title creates a new project.
 - Videos made before this change were published directly under `tmp/bsve/<job>/`.
   They are no longer linked from anywhere; `bsve_doctor.php` flags leftovers.
+
+## How the app uploads
+
+A single request holding every clip made the phone build the whole multipart
+body in memory and crash with large videos. The app now uploads in steps
+(`bsve_upload.php`): `start` (text only, creates the job) -> one streamed
+`file` request per clip and for the sound track -> `finish` (queues the job).
+Each file only has to fit PHP's `upload_max_filesize` / `post_max_size`, not
+the total. Jobs left in the `uploading` state for over a day are deleted by the
+worker.

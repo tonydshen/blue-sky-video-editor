@@ -36,3 +36,6 @@ backend/bsve_config.local.php
 
 # Build output
 build/
+
+# Local test media (large; never upload to GitHub)
+local/
