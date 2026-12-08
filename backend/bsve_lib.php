@@ -407,24 +407,42 @@ function bsve_text_file(string $dir, string $name, string $text): string
     return $path;
 }
 
-/** A drawtext filter drawing $text at one of the four named positions. */
-function bsve_drawtext(string $textPath, string $position, int $fontSize): string
+/**
+ * The filter(s) that draw a caption at one of the four named positions,
+ * returned as a comma-joined string for a linear filter chain.
+ *
+ * Top and bottom captions are ordinary drawtext. drawtext cannot rotate text,
+ * so the side captions turn the whole frame, write the caption across the top
+ * of the turned frame, and turn it back:
+ *   left  - reads upward   (frame turned clockwise, text, turned back)
+ *   right - reads downward (frame turned counter-clockwise, text, turned back)
+ * A side caption can only be as long as the frame is tall, so its font is
+ * shrunk to fit long text.
+ */
+function bsve_drawtext(string $textPath, string $position, int $fontSize, string $text = '', int $frameH = 720): string
 {
     $margin = 48;
-    $xy = match ($position) {
-        'top'    => "x=(w-text_w)/2:y={$margin}",
-        'left'   => "x={$margin}:y=(h-text_h)/2",
-        'right'  => "x=w-text_w-{$margin}:y=(h-text_h)/2",
-        default  => "x=(w-text_w)/2:y=h-text_h-{$margin}",
-    };
-
-    return sprintf(
-        'drawtext=fontfile=%s:textfile=%s:fontcolor=white:fontsize=%d:box=1:boxcolor=black@0.45:boxborderw=14:%s',
-        BSVE_FONT,
-        $textPath,
-        $fontSize,
-        $xy
+    $box = 'fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=14';
+    $draw = static fn (int $size, string $xy): string => sprintf(
+        'drawtext=fontfile=%s:textfile=%s:%s:fontsize=%d:%s',
+        BSVE_FONT, $textPath, $box, $size, $xy
     );
+
+    if ($position === 'left' || $position === 'right') {
+        // Room along the frame's height, less margins and the box padding.
+        $room = $frameH - 2 * $margin - 28;
+        $chars = max(1, function_exists('mb_strlen') ? mb_strlen($text, 'UTF-8') : strlen($text));
+        $size = (int) max(18, min($fontSize, floor($room / ($chars * 0.68))));
+        $caption = $draw($size, "x=(w-text_w)/2:y={$margin}");
+        // transpose=1 turns the frame clockwise, transpose=2 counter-clockwise.
+        return $position === 'left'
+            ? "transpose=1,{$caption},transpose=2"
+            : "transpose=2,{$caption},transpose=1";
+    }
+
+    return $draw($fontSize, $position === 'top'
+        ? "x=(w-text_w)/2:y={$margin}"
+        : "x=(w-text_w)/2:y=h-text_h-{$margin}");
 }
 
 /**
@@ -506,7 +524,9 @@ function bsve_build_ffmpeg_args(array $plan, array $job, string $workDir, string
             $chain[] = bsve_drawtext(
                 bsve_text_file($txtDir, 'clip_' . $n, $clip['text']),
                 $clip['position'],
-                $clip['font_size']
+                $clip['font_size'],
+                $clip['text'],
+                $h
             );
         }
         // setpts last, then fps, to hand xfade a CFR input (see the docblock).

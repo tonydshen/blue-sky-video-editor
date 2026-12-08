@@ -1,5 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
-import { File, UploadType } from "expo-file-system";
+import * as DocumentPicker from "expo-document-picker";
 import { fetch } from "expo/fetch";
 import * as ImagePicker from "expo-image-picker";
 import * as VideoThumbnails from "expo-video-thumbnails";
@@ -106,43 +106,63 @@ async function postFields(fields: Record<string, string>) {
   }
 }
 
-// One file, streamed. Retries a couple of times on network trouble.
+// One file, streamed from disk by React Native's own XMLHttpRequest (the same
+// approach Blue Sky Post uses). expo/fetch can't do this: it loads every file
+// fully into memory. Retries a couple of times on network trouble.
+function sendFile(
+  file: { uri: string; name: string; type: string },
+  fields: Record<string, string>,
+  onProgress: (fraction: number) => void,
+): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const form = new FormData();
+    for (const [k, v] of Object.entries(fields)) form.append(k, v);
+    form.append("file", file as any);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", UPLOAD_URL);
+    // No Content-Type: it must carry the multipart boundary, added automatically.
+    xhr.setRequestHeader("X-Requested-With", "XMLHttpRequest");
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(e.loaded / e.total);
+    };
+    xhr.onload = () => {
+      try {
+        resolve(JSON.parse(xhr.responseText));
+      } catch {
+        reject(
+          new Error(
+            xhr.status === 413
+              ? "That file is larger than the server accepts."
+              : `The server sent an unexpected reply (HTTP ${xhr.status}).`,
+          ),
+        );
+      }
+    };
+    xhr.onerror = () => reject(new Error("network error"));
+    xhr.ontimeout = () => reject(new Error("network timeout"));
+    xhr.send(form);
+  });
+}
+
 async function uploadOneFile(
-  uri: string,
-  mimeType: string,
+  file: { uri: string; name: string; type: string },
   fields: Record<string, string>,
   onProgress: (fraction: number) => void,
 ) {
-  let lastError: unknown;
+  let lastError: Error = new Error("Upload failed.");
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const result = await new File(uri).upload(UPLOAD_URL, {
-        uploadType: UploadType.MULTIPART,
-        fieldName: "file",
-        mimeType,
-        parameters: fields,
-        onProgress: ({ bytesSent, totalBytes }) =>
-          onProgress(totalBytes > 0 ? bytesSent / totalBytes : 0),
-      });
-      let json: any;
-      try {
-        json = JSON.parse(result.body);
-      } catch {
-        throw new Error(
-          result.status === 413
-            ? "That file is larger than the server accepts."
-            : `The server sent an unexpected reply (HTTP ${result.status}).`,
-        );
-      }
-      if (!json.ok) throw new Error(json.error ?? `Upload failed (HTTP ${result.status}).`);
+      const json = await sendFile(file, fields, onProgress);
+      if (!json.ok) throw Object.assign(new Error(json.error ?? "Upload failed."), { fatal: true });
       return;
     } catch (e) {
-      lastError = e;
-      const retryable = !(e instanceof Error) || /network|timeout|connection|failed to connect|reset|unable to upload|socket/i.test(e.message);
-      if (!retryable || attempt === 3) break;
+      lastError = e instanceof Error ? e : new Error("Upload failed.");
+      // Retry only network trouble, never an answer from the server.
+      if ((lastError as any).fatal || !/network/i.test(lastError.message)) break;
     }
   }
-  throw lastError instanceof Error ? lastError : new Error("Upload failed.");
+  throw lastError;
 }
 
 // --- Types ---
@@ -187,17 +207,25 @@ interface Profile {
   phone: string;
 }
 
-// The seven transitions the user can pick for each gap between clips.
-// `wipeleft` is the default for any gap the user leaves alone.
+// Every transition the server can render (its BSVE_TRANSITIONS list), for each
+// gap between clips. `wipeleft` is the default for any gap the user leaves alone.
 const DEFAULT_TRANSITION = "wipeleft";
 const TRANSITIONS: { key: string; label: string; icon: string }[] = [
   { key: "wipeleft", label: "Wipe →", icon: "▶" },
   { key: "wiperight", label: "Wipe ←", icon: "◀" },
-  { key: "fade", label: "Fade", icon: "◑" },
-  { key: "dissolve", label: "Dissolve", icon: "▒" },
+  { key: "wipeup", label: "Wipe ↑", icon: "▲" },
+  { key: "wipedown", label: "Wipe ↓", icon: "▼" },
   { key: "slideleft", label: "Slide →", icon: "⇨" },
   { key: "slideright", label: "Slide ←", icon: "⇦" },
-  { key: "circleopen", label: "Circle", icon: "◎" },
+  { key: "slideup", label: "Slide ↑", icon: "⇧" },
+  { key: "slidedown", label: "Slide ↓", icon: "⇩" },
+  { key: "smoothleft", label: "Smooth →", icon: "➜" },
+  { key: "smoothright", label: "Smooth ←", icon: "⬅" },
+  { key: "fade", label: "Fade", icon: "◑" },
+  { key: "dissolve", label: "Dissolve", icon: "▒" },
+  { key: "circleopen", label: "Circle open", icon: "◎" },
+  { key: "circleclose", label: "Circle close", icon: "◉" },
+  { key: "radial", label: "Radial", icon: "✱" },
 ];
 
 const POSITIONS: Position[] = ["top", "bottom", "left", "right"];
@@ -450,6 +478,7 @@ function TransitionPicker({
       <TouchableOpacity style={styles.modalBackdrop} activeOpacity={1} onPress={onClose}>
         <View style={styles.modalCard}>
           <Text style={styles.section}>{title}</Text>
+          <ScrollView style={styles.pickList}>
           {TRANSITIONS.map((t) => (
             <TouchableOpacity
               key={t.key}
@@ -461,6 +490,7 @@ function TransitionPicker({
               {active === t.key && <Text style={styles.pickCheck}>✓</Text>}
             </TouchableOpacity>
           ))}
+          </ScrollView>
         </View>
       </TouchableOpacity>
     </Modal>
@@ -544,6 +574,9 @@ export default function BlueSkyVideoEditor() {
       mediaTypes: ["videos"],
       allowsMultipleSelection: true,
       quality: 1,
+      // Android's newer Photo Picker hides real file names (they come back as
+      // numbers such as "4088.mp4"). The legacy picker reports the real name.
+      legacy: true,
     });
     if (result.canceled) return;
 
@@ -560,23 +593,23 @@ export default function BlueSkyVideoEditor() {
   };
 
   const addSoundTrack = async () => {
-    // Accept common audio types, and video files the user wants the audio from.
-    // expo-file-system's own picker (ACTION_OPEN_DOCUMENT) gives the app a
-    // read grant it can use later for the upload, and keeps it across restarts.
-    // The other picker's URIs were refused with "Permission Denial".
+    // The document picker reports the file's real display name (the other
+    // pickers only give an id such as "video:4084"), and copies the file into
+    // the app's cache so it can be streamed up. Audio files, or video files
+    // the user wants the sound from.
     try {
-      const picked = await File.pickFileAsync({
-        mimeTypes: ["audio/*", "video/*"],
+      const result = await DocumentPicker.getDocumentAsync({
+        type: ["audio/*", "video/*"],
+        copyToCacheDirectory: true,
       });
-      if (picked.canceled) return;
-      const f = picked.result;
-      let size: number | undefined;
-      try {
-        size = f.size ?? undefined;
-      } catch {
-        size = undefined;
-      }
-      setSoundTrack({ uri: f.uri, name: f.name, mimeType: "", size });
+      if (result.canceled) return;
+      const a = result.assets[0];
+      setSoundTrack({
+        uri: a.uri,
+        name: a.name,
+        mimeType: a.mimeType ?? "",
+        size: a.size ?? undefined,
+      });
     } catch (e: unknown) {
       Alert.alert(
         "Could not add sound",
@@ -717,8 +750,7 @@ export default function BlueSkyVideoEditor() {
         setProgress(label);
         try {
           await uploadOneFile(
-            clip.uri,
-            guessMime(clip.name, "video/mp4"),
+            { uri: clip.uri, name: clip.name, type: guessMime(clip.name, "video/mp4") },
             { action: "file", kind: "clip", index: String(i), name: clip.name, ...auth },
             (f) => setProgress(`${label} — ${Math.round(f * 100)}%`),
           );
@@ -731,8 +763,11 @@ export default function BlueSkyVideoEditor() {
         setProgress(label);
         try {
           await uploadOneFile(
-            soundTrack.uri,
-            guessMime(soundTrack.name, "audio/mpeg"),
+            {
+              uri: soundTrack.uri,
+              name: soundTrack.name,
+              type: soundTrack.mimeType || guessMime(soundTrack.name, "audio/mpeg"),
+            },
             { action: "file", kind: "sound", index: "0", name: soundTrack.name, ...auth },
             (f) => setProgress(`${label} — ${Math.round(f * 100)}%`),
           );
@@ -1312,6 +1347,7 @@ const styles = StyleSheet.create({
     padding: 24,
   },
   modalCard: { backgroundColor: "#fff", borderRadius: 12, padding: 16 },
+  pickList: { maxHeight: 420 },
   pickRow: {
     flexDirection: "row",
     alignItems: "center",
