@@ -217,6 +217,23 @@ try {
     $pdo = bsve_pdo();
     $n = $pdo->query('SELECT COUNT(*) FROM customers WHERE app_code = ' . (int) BSVE_APP_CODE)->fetchColumn();
     ok('connected to the bluesky database', "$n user(s) registered under app code " . BSVE_APP_CODE);
+    if (bsve_subscriptions_ready($pdo)) {
+        $active = $pdo->query("SELECT COUNT(*) FROM app_subscriptions WHERE app_id = " . (int) BSVE_APP_CODE . " AND status = 'Active'")->fetchColumn();
+        ok('app subscriptions are checked', "$active Active subscription(s) to this app");
+    } else {
+        warning(
+            'apps / app_subscriptions tables do not exist',
+            "Subscriptions are not checked yet. Run once: sudo mysql bluesky < backend/apps_and_subscriptions.sql"
+        );
+    }
+    $have = bsve_name_cols($pdo);
+    $missing = array_values(array_filter(['middle_name', 'suffix', 'name_seq'], static fn ($c) => !isset($have[$c])));
+    $missing
+        ? warning(
+            'customers lacks: ' . implode(', ', $missing),
+            "Middle name / suffix are not saved yet. Run once: sudo mysql bluesky < backend/customers_name_columns.sql"
+        )
+        : ok('customers has the middle name, suffix and same-name number columns');
 } catch (Throwable $e) {
     bad(
         'cannot use the bluesky database: ' . $e->getMessage(),

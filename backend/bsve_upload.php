@@ -162,6 +162,8 @@ if ($action === 'file' || $action === 'finish') {
 // ask before sending any large files.
 $fname = bsve_post('fname');
 $lname = bsve_post('lname');
+$mname = bsve_post('mname');
+$suffix = bsve_post('suffix');
 $email = trim(bsve_post('email'));
 $phone = bsve_post('phone');
 
@@ -177,8 +179,23 @@ try {
 }
 
 $registerLink = BSVE_REGISTER_URL . '?' . http_build_query([
-    'fname' => $fname, 'lname' => $lname, 'email' => $email, 'phone' => $phone,
+    'fname' => $fname, 'mname' => $mname, 'lname' => $lname, 'suffix' => $suffix, 'email' => $email, 'phone' => $phone,
 ]);
+
+// Registered is not enough: the subscription to this app must be Active (not Unsubscribed or Suspended).
+// Checked for both the pre-upload check and the real upload.
+if ($customer) {
+    try {
+        $blocked = bsve_subscription_block(bsve_pdo(), (int) $customer['id']);
+    } catch (Throwable $e) {
+        error_log('bsve_upload.php: subscription check failed: ' . $e->getMessage());
+        bsve_fail("We couldn't check your subscription right now. Please try again later.", 500);
+    }
+    if ($blocked !== null) {
+        echo json_encode(['ok' => false, 'registered' => true, 'subscription' => 'inactive', 'error' => $blocked]);
+        exit;
+    }
+}
 
 if (bsve_post('action', 'upload') === 'check_user') {
     echo json_encode(['ok' => true, 'registered' => (bool) $customer, 'register_url' => $registerLink]);
@@ -195,7 +212,9 @@ if (!$customer) {
 }
 // Videos and records use the registered name.
 $fname = $customer['first_name'];
+$mname = (string) ($customer['middle_name'] ?? '');
 $lname = $customer['last_name'];
+$suffix = (string) ($customer['suffix'] ?? '');
 $userDir = bsve_user_dir_name($customer);
 
 // --- action=start: create the job. The files follow, one request each. ---
@@ -281,7 +300,10 @@ $job = [
     ],
     'profile' => [
         'fname' => $fname,
+        'mname' => $mname,
         'lname' => $lname,
+        'suffix' => $suffix,
+        'display_name' => bsve_display_name($customer),
         'email' => $email,
         'phone' => $phone,
     ],

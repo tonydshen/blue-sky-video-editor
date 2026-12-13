@@ -202,10 +202,26 @@ interface Ending {
 
 interface Profile {
   fname: string;
+  /** Optional. */
+  mname: string;
   lname: string;
+  /** Optional: Sr., Jr., I, II, III ... Helps tell apart customers who share a common name. */
+  suffix: string;
   email: string;
   phone: string;
 }
+
+const NAME_SUFFIXES = ["Sr.", "Jr.", "I", "II", "III", "IV", "V"];
+
+/** "Tony D Shen, Sr." for credits and copyright lines. */
+const fullName = (p: Profile) => {
+  const name = [p.fname, p.mname, p.lname]
+    .map((x) => (x ?? "").trim())
+    .filter(Boolean)
+    .join(" ");
+  const suffix = (p.suffix ?? "").trim();
+  return suffix ? `${name}, ${suffix}` : name;
+};
 
 // Every transition the server can render (its BSVE_TRANSITIONS list), for each
 // gap between clips. `wipeleft` is the default for any gap the user leaves alone.
@@ -509,7 +525,9 @@ export default function BlueSkyVideoEditor() {
   const [ending, setEnding] = useState<Ending>(EMPTY_ENDING);
   const [profile, setProfile] = useState<Profile>({
     fname: "",
+    mname: "",
     lname: "",
+    suffix: "",
     email: "",
     phone: "",
   });
@@ -525,7 +543,8 @@ export default function BlueSkyVideoEditor() {
       if (savedVideo) setLastVideoUrl(JSON.parse(savedVideo));
       const savedProfile = await AsyncStorage.getItem("@user_profile");
       const savedDraft = await AsyncStorage.getItem("@bsve_draft");
-      if (savedProfile) setProfile(JSON.parse(savedProfile));
+      // Profiles saved by older versions have no middle name or suffix.
+      if (savedProfile) setProfile((p) => ({ ...p, ...JSON.parse(savedProfile) }));
       if (savedDraft) {
         const d = JSON.parse(savedDraft);
         setProjectTitle(d.projectTitle ?? "");
@@ -690,7 +709,9 @@ export default function BlueSkyVideoEditor() {
       const check = new FormData();
       check.append("action", "check_user");
       check.append("fname", profile.fname);
+      check.append("mname", profile.mname);
       check.append("lname", profile.lname);
+      check.append("suffix", profile.suffix);
       check.append("email", profile.email.trim());
       check.append("phone", profile.phone);
       const checkRes = await fetch(UPLOAD_URL, { method: "POST", body: check });
@@ -712,13 +733,15 @@ export default function BlueSkyVideoEditor() {
         cover_subtitle: cover.subtitle,
         ending_message: ending.message.trim() || "Thanks for watching!",
         ending_credits:
-          ending.credits.trim() || `${profile.fname} ${profile.lname}`.trim(),
+          ending.credits.trim() || fullName(profile),
         ending_copyright:
           ending.copyright.trim() ||
-          `© ${new Date().getFullYear()} ${profile.fname} ${profile.lname}`.trim(),
+          `© ${new Date().getFullYear()} ${fullName(profile)}`.trim(),
         ending_disclaimer: ending.disclaimer,
         fname: profile.fname,
+        mname: profile.mname,
         lname: profile.lname,
+        suffix: profile.suffix,
         email: profile.email.trim(),
         phone: profile.phone,
         clip_count: String(clips.length),
@@ -1037,7 +1060,7 @@ export default function BlueSkyVideoEditor() {
       <Text style={styles.label}>Credits</Text>
       <TextInput
         style={styles.input}
-        placeholder={`${profile.fname} ${profile.lname}`.trim() || "Your name"}
+        placeholder={fullName(profile) || "Your name"}
         value={ending.credits}
         onChangeText={(credits) => setEnding({ ...ending, credits })}
       />
@@ -1045,7 +1068,7 @@ export default function BlueSkyVideoEditor() {
       <Text style={styles.label}>Copyright</Text>
       <TextInput
         style={styles.input}
-        placeholder={`© ${new Date().getFullYear()} ${profile.fname} ${profile.lname}`.trim()}
+        placeholder={`© ${new Date().getFullYear()} ${fullName(profile)}`.trim()}
         value={ending.copyright}
         onChangeText={(copyright) => setEnding({ ...ending, copyright })}
       />
@@ -1076,12 +1099,50 @@ export default function BlueSkyVideoEditor() {
         onChangeText={(fname) => saveProfile({ ...profile, fname })}
       />
 
+      <Text style={styles.label}>Middle name (optional)</Text>
+      <TextInput
+        style={styles.input}
+        value={profile.mname}
+        onChangeText={(mname) => saveProfile({ ...profile, mname })}
+      />
+
       <Text style={styles.label}>Last name</Text>
       <TextInput
         style={styles.input}
         value={profile.lname}
         onChangeText={(lname) => saveProfile({ ...profile, lname })}
       />
+
+      <Text style={styles.label}>Suffix (optional)</Text>
+      <TextInput
+        style={styles.input}
+        maxLength={20}
+        placeholder="Sr., Jr., I, II, III …"
+        value={profile.suffix}
+        onChangeText={(suffix) => saveProfile({ ...profile, suffix })}
+      />
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+        {NAME_SUFFIXES.map((x) => (
+          <TouchableOpacity
+            key={x}
+            onPress={() => saveProfile({ ...profile, suffix: profile.suffix === x ? "" : x })}
+            style={{
+              paddingHorizontal: 12,
+              paddingVertical: 6,
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: "#007bff",
+              backgroundColor: profile.suffix === x ? "#007bff" : "#fff",
+            }}
+          >
+            <Text style={{ color: profile.suffix === x ? "#fff" : "#007bff" }}>{x}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+      <Text style={styles.hint}>
+        Middle name and suffix help tell apart customers who share a common
+        name.
+      </Text>
 
       <Text style={styles.label}>Email *</Text>
       <TextInput

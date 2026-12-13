@@ -15,12 +15,12 @@
 // be served over HTTP.
 //
 // BSVE_PUB_DIR is PUBLIC and holds only finished MP4s, one folder per user
-// (First_Last_ID) and one subfolder per project:
+// (First_Middle_Last_Suffix_ID) and one subfolder per project:
 //     uploads/Tony_Shen_12/my-trip/my-trip.mp4
 // Nothing else is ever copied there.
 //
 // Each user's list of projects (title -> folder) is kept in the private
-// BSVE_WORK_DIR/users/<First_Last_ID>/projects.json, not beside the video.
+// BSVE_WORK_DIR/users/<First_Middle_Last_Suffix_ID>/projects.json, not beside the video.
 const BSVE_WORK_DIR = '/var/lib/bsve/';
 const BSVE_PUB_DIR  = '/var/www/html/tmp/bsve/uploads/';
 const BSVE_PUB_URL  = 'https://datacommlab.com/tmp/bsve/uploads/';

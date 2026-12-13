@@ -671,6 +671,134 @@ function bsve_pdo(): PDO
     );
 }
 
+/**
+ * Optional name columns (middle_name, suffix, name_seq) on the shared customers
+ * table. They exist only after backend/customers_name_columns.sql has been run;
+ * until then everything keeps working with first and last name only.
+ *
+ * @return array<string,true>
+ */
+function bsve_name_cols(PDO $pdo): array
+{
+    static $cols = null;
+    if ($cols === null) {
+        $cols = [];
+        foreach ($pdo->query('SHOW COLUMNS FROM customers') as $r) {
+            $cols[strtolower($r['Field'])] = true;
+        }
+    }
+    return $cols;
+}
+
+/** "Tony D Shen, Sr., 01": first [middle] last[, suffix][, number that tells equal names apart]. */
+function bsve_display_name(array $r): string
+{
+    $name = trim($r['first_name'] . ' ' . trim((string) ($r['middle_name'] ?? '')) . ' ' . $r['last_name']);
+    $name = (string) preg_replace('/\s+/u', ' ', $name);
+    $suffix = trim((string) ($r['suffix'] ?? ''));
+    if ($suffix !== '') {
+        $name .= ', ' . $suffix;
+    }
+    $seq = (int) ($r['name_seq'] ?? 0);
+    if ($seq > 0) {
+        $name .= ', ' . sprintf('%02d', $seq);
+    }
+    return $name;
+}
+
+/**
+ * The number that tells a new customer from earlier ones with the very same name
+ * (first, middle, last and suffix, ignoring case) in this app: null for the
+ * first, then 1, 2, 3 ... shown as 01, 02, 03. Call inside the registration
+ * transaction. Returns false when all 99 numbers are taken.
+ *
+ * @return int|null|false
+ */
+function bsve_next_name_seq(PDO $pdo, string $first, string $middle, string $last, string $suffix)
+{
+    $stmt = $pdo->prepare(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(name_seq), 0) AS top FROM customers
+         WHERE app_code = ? AND LOWER(first_name) = LOWER(?) AND LOWER(COALESCE(middle_name, '')) = LOWER(?)
+           AND LOWER(last_name) = LOWER(?) AND LOWER(COALESCE(suffix, '')) = LOWER(?) FOR UPDATE"
+    );
+    $stmt->execute([BSVE_APP_CODE, $first, $middle, $last, $suffix]);
+    $row = $stmt->fetch();
+    if ((int) $row['n'] === 0) {
+        return null;
+    }
+    $next = max((int) $row['top'], 0) + 1;
+    return $next > 99 ? false : $next;
+}
+
+/**
+ * Which apps a customer may open lives in `apps` and `app_subscriptions`
+ * (backend/apps_and_subscriptions.sql). Until that file has been run the tables
+ * don't exist and nothing is checked, so deploying this first is safe.
+ */
+function bsve_subscriptions_ready(PDO $pdo): bool
+{
+    static $ready = null;
+    if ($ready === null) {
+        try {
+            $pdo->query('SELECT 1 FROM app_subscriptions LIMIT 1');
+            $pdo->query('SELECT 1 FROM apps LIMIT 1');
+            $ready = true;
+        } catch (PDOException $e) {
+            // "Table doesn't exist" (1146), or "SELECT denied" (1142): the web user has no rights on a table
+            // that was never created, and MySQL reports that instead. Anything else is a real error.
+            if (!in_array((int) ($e->errorInfo[1] ?? 0), [1146, 1142], true)) {
+                throw $e;
+            }
+            $ready = false;
+        }
+    }
+    return $ready;
+}
+
+/** A new customer starts with an Active subscription to this app. No-op until the tables exist. */
+function bsve_start_subscription(PDO $pdo, int $customerId, string $note = ''): void
+{
+    if (!bsve_subscriptions_ready($pdo)) {
+        return;
+    }
+    $pdo->prepare(
+        "INSERT IGNORE INTO app_subscriptions (customer_id, app_id, status, subscribed_at, status_changed_at, notes)
+         VALUES (?, ?, 'Active', NOW(), NOW(), ?)"
+    )->execute([$customerId, BSVE_APP_CODE, $note !== '' ? $note : null]);
+}
+
+/**
+ * Called when the app asks to make a video: null when the customer may use the
+ * app, otherwise the message to show. A customer with no subscription row (added
+ * by hand, or before subscriptions existed) counts as subscribed and gets an
+ * Active row.
+ */
+function bsve_subscription_block(PDO $pdo, int $customerId): ?string
+{
+    if (!bsve_subscriptions_ready($pdo)) {
+        return null;
+    }
+    $stmt = $pdo->prepare(
+        'SELECT s.status, a.app_name FROM app_subscriptions s
+         LEFT JOIN apps a ON a.app_id = s.app_id WHERE s.customer_id = ? AND s.app_id = ?'
+    );
+    $stmt->execute([$customerId, BSVE_APP_CODE]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        bsve_start_subscription($pdo, $customerId, 'created automatically on first use');
+        return null;
+    }
+    $app = $row['app_name'] ?: 'Blue Sky Video Editor';
+    if ($row['status'] === 'Active') {
+        $pdo->prepare('UPDATE app_subscriptions SET last_opened_at = NOW() WHERE customer_id = ? AND app_id = ?')
+            ->execute([$customerId, BSVE_APP_CODE]);
+        return null;
+    }
+    return $row['status'] === 'Suspended'
+        ? "Your $app account is suspended. Please contact support@datacommlab.com."
+        : "Your subscription to $app is no longer active. Please contact support@datacommlab.com to resubscribe.";
+}
+
 /** The user's customer record for this app, or null (email match ignores case). */
 function bsve_find_customer(PDO $pdo, string $email): ?array
 {
@@ -678,18 +806,31 @@ function bsve_find_customer(PDO $pdo, string $email): ?array
     if ($email === '') {
         return null;
     }
+    $extra = '';
+    $have = bsve_name_cols($pdo);
+    foreach (['middle_name', 'suffix', 'name_seq'] as $col) {
+        if (isset($have[$col])) {
+            $extra .= ", $col";
+        }
+    }
     $stmt = $pdo->prepare(
-        'SELECT id, first_name, last_name, email FROM customers WHERE email = ? AND app_code = ? LIMIT 1'
+        "SELECT id, first_name, last_name, email{$extra} FROM customers WHERE email = ? AND app_code = ? LIMIT 1"
     );
     $stmt->execute([$email, BSVE_APP_CODE]);
     return $stmt->fetch() ?: null;
 }
 
-/** First_Last_ID, e.g. Tony_Shen_12. Letters and digits only in the names. */
+/**
+ * First_Middle_Last_Suffix_ID, e.g. Tony_D_Shen_Sr_12. Letters and digits only in
+ * the names; missing middle name or suffix is simply left out. The ID already makes
+ * the folder unique, so the two-digit name number is not part of it.
+ */
 function bsve_user_dir_name(array $customer): string
 {
     $parts = [];
-    foreach ([$customer['first_name'], $customer['last_name']] as $name) {
+    foreach ([
+        $customer['first_name'], $customer['middle_name'] ?? '', $customer['last_name'], $customer['suffix'] ?? '',
+    ] as $name) {
         $clean = preg_replace('/[^a-zA-Z0-9]/', '', (string) $name);
         if ($clean !== '') {
             $parts[] = $clean;

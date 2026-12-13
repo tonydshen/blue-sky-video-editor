@@ -13,7 +13,7 @@ app  --multipart POST-->  scripts/bsve_upload.php  -->  /var/lib/bsve/<job>/job.
                                                               |
                               Claude plans the edit --> FFmpeg renders
                                                               |
-                        /var/www/html/tmp/bsve/uploads/<First_Last_ID>/<project>/<project>.mp4 (public) --> link shown in the app
+                        /var/www/html/tmp/bsve/uploads/<First_Middle_Last_Suffix_ID>/<project>/<project>.mp4 (public) --> link shown in the app
 ```
 
 ## Storage layout — and why it is split
@@ -21,8 +21,8 @@ app  --multipart POST-->  scripts/bsve_upload.php  -->  /var/lib/bsve/<job>/job.
 | Directory | Holds | Served over HTTP? |
 | --- | --- | --- |
 | `/var/lib/bsve/<job-id>/` | `job.json` (name, email, phone, IP), the raw uploaded clips, caption sidecars, `render.log`, the worker lock | **No** — outside the web root |
-| `/var/www/html/tmp/bsve/uploads/<First_Last_ID>/<project>/` | the finished `.mp4`, nothing else | Yes |
-| `/var/lib/bsve/users/<First_Last_ID>/projects.json` | the user's project list (title -> folder) | **No** |
+| `/var/www/html/tmp/bsve/uploads/<First_Middle_Last_Suffix_ID>/<project>/` | the finished `.mp4`, nothing else | Yes |
+| `/var/lib/bsve/users/<First_Middle_Last_Suffix_ID>/projects.json` | the user's project list (title -> folder) | **No** |
 
 The finished video needs a public URL so the user can open it from an email.
 Everything else must not be public: a job id is only a timestamp plus random
@@ -244,7 +244,33 @@ for cost, change `BSVE_MODEL` in `bsve_config.php` to `claude-sonnet-5`.
   table as Blue Sky Post, under app code **1002** (`BSVE_APP_CODE`). The server
   needs `/var/www/html/includes/bluesky_db.php` (already there for Blue Sky Post).
   The app asks the server to check registration before uploading any clips.
-- Each user's videos live in `uploads/First_Last_ID/<project>/<project>.mp4`.
+- Names: the profile and registration page also take an optional **middle name**
+  and **suffix** (Sr., Jr., I, II, III …) so customers with common names can be
+  told apart. This needs three new columns on `customers`; run once, as a MySQL
+  user that may ALTER (the web user can't):
+  `sudo mysql bluesky < backend/customers_name_columns.sql`
+  (`bsve_doctor.php` warns until it's done; registration keeps working without
+  it, but the extra name parts are not saved). A new customer whose full name
+  (first + middle + last + suffix, any case) already exists in the same app gets
+  a two-digit number: `Tony D Shen, Sr.` → `Tony D Shen, Sr., 01`, `…, 02`.
+  The number lives in `name_seq`; names are never rewritten.
+- Subscriptions: one person can use several Blue Sky apps, so access is kept in
+  two tables, `apps` (the catalog: 1001 Blue Sky Post, 1002 this app, 1003 bsved)
+  and `app_subscriptions` (one row per customer per app: status `Active`,
+  `Unsubscribed` or `Suspended`, dates, notes). Before it accepts an upload, the
+  server checks that the customer's subscription to this app is **Active**; the
+  app shows the server's message otherwise. Create the tables and back-fill every
+  existing customer as Active, once, as a MySQL admin:
+  `sudo mysql bluesky < backend/apps_and_subscriptions.sql`
+  (until then nothing is checked, so the order of deploy and SQL doesn't matter).
+  A customer with no subscription row counts as subscribed and gets an Active
+  row. Change a status with `sudo php /var/www/html/scripts/app_subscriptions.php
+  set <email> <app_id> <Active|Unsubscribed|Suspended> ["note"]` (installed by the
+  bsved deploy) or `list [email]`. Rows are never deleted, so the history stays.
+- Each user's videos live in `uploads/First_Middle_Last_Suffix_ID/<project>/<project>.mp4`
+  (middle name and suffix left out when empty, e.g. `Tony_D_Shen_Sr_12`; the ID
+  already makes it unique, so the two-digit number is not part of it).
+  Folders made before this change keep their old `First_Last_ID` name.
 - A project is identified by its title (case and spacing ignored). Making a
   video with the title of an existing project replaces that video and keeps its
   link; any other title creates a new project.
